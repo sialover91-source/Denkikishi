@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>기사 필기 학습 · 전기기사 · 에너지관리기사</title>
+  <meta name="description" content="전기기사·에너지관리기사 필기 연습문제, 모의고사, 암기카드, 학습 계획">
+  <meta name="theme-color" content="#1f5fbf">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231f5fbf'/%3E%3Cpath d='M36 8 18 36h12l-4 20 20-30H34z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#home">기사 필기 학습</a>
+    <a class="top-link" href="#settings" aria-label="설정과 내 문제">설정</a>
+  </header>
+
+  <main id="view" tabindex="-1" aria-live="polite"></main>
+
+  <nav class="tabbar" aria-label="메뉴">
+    <button type="button" data-tab="home">홈</button>
+    <button type="button" data-tab="quiz">문제</button>
+    <button type="button" data-tab="mock">모의고사</button>
+    <button type="button" data-tab="cards">암기</button>
+    <button type="button" data-tab="plan">계획</button>
+  </nav>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <noscript><p class="noscript">이 사이트는 자바스크립트가 켜져 있어야 동작합니다.</p></noscript>
+  <script src="data.js"></script>
+  <script src="data-elec.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

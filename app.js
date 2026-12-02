@@ -1,0 +1,1096 @@
+/* 기사 필기 학습 — 앱 로직 (외부 라이브러리 없음, 기록은 브라우저 localStorage에만 저장) */
+(function () {
+  'use strict';
+
+  const D = window.CQ_DATA;
+  const view = document.getElementById('view');
+  const toastEl = document.getElementById('toast');
+  if (!D) { view.textContent = 'data.js를 불러오지 못했습니다. index.html과 같은 폴더에 있는지 확인하세요.'; return; }
+
+  /* ───────── 저장소 ───────── */
+  const KEY = 'kisa-study.v1';
+  function emptyStore() {
+    return {
+      stats: {}, plan: {}, custom: [], cards: {}, days: {}, mocks: [], marks: {}, notes: {},
+      pref: { exam: 'elec', sub: 'all', mode: 'random', src: 'all', reveal: 'after', listShow: true }
+    };
+  }
+  function normalize(s) {
+    const base = emptyStore();
+    if (!s || typeof s !== 'object') return base;
+    Object.keys(base).forEach(function (k) { if (s[k] === undefined || s[k] === null) s[k] = base[k]; });
+    if (!Array.isArray(s.custom)) s.custom = [];
+    if (!Array.isArray(s.mocks)) s.mocks = [];
+    s.pref = Object.assign({}, base.pref, s.pref);
+    return s;
+  }
+  function loadStore() {
+    try { return normalize(JSON.parse(localStorage.getItem(KEY))); } catch (e) { return emptyStore(); }
+  }
+  let store = loadStore();
+  let warnedStorage = false;
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(store)); return true; }
+    catch (e) {
+      if (!warnedStorage) { warnedStorage = true; toast('브라우저 저장 공간이 부족하거나 저장이 막혀 있습니다.'); }
+      return false;
+    }
+  }
+
+  /* ───────── 유틸 ───────── */
+  const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ESC[c]; }); }
+  function fmt(s) {
+    return esc(s)
+      .replace(/_\{([^}]*)\}/g, '<sub>$1</sub>')
+      .replace(/\^\{([^}]*)\}/g, '<sup>$1</sup>')
+      .replace(/\n/g, '<br>');
+  }
+  function shuffle(arr) {
+    const a = arr.slice();
+    for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); const t = a[i]; a[i] = a[j]; a[j] = t; }
+    return a;
+  }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function ymd(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function parseYmd(s) { const p = s.split('-'); return new Date(+p[0], +p[1] - 1, +p[2]); }
+  function today() { return ymd(new Date()); }
+  function daysUntil(s) {
+    const n = new Date();
+    const t0 = new Date(n.getFullYear(), n.getMonth(), n.getDate());
+    return Math.round((parseYmd(s) - t0) / 86400000);
+  }
+  function fmtDay(s) { const d = parseYmd(s); return (d.getMonth() + 1) + '.' + d.getDate() + '(' + '일월화수목금토'.charAt(d.getDay()) + ')'; }
+  function pct(a, b) { return b ? Math.round(a / b * 100) : 0; }
+  function normKey(s) { return String(s == null ? '' : s).replace(/\s+/g, '').toLowerCase(); }
+  let toastTimer = null;
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.hidden = true; }, 2400);
+  }
+  function download(name, text, type) {
+    const blob = new Blob([text], { type: type || 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  }
+
+  /* ───────── 데이터 도우미 ───────── */
+  const EXAM_IDS = Object.keys(D.exams);
+  function examName(ex) { return D.exams[ex] ? D.exams[ex].name : ex; }
+  function subjects(ex) { return D.exams[ex] ? D.exams[ex].subjects : []; }
+  function subjName(ex, id) {
+    const s = subjects(ex).filter(function (x) { return x.id === id; })[0];
+    return s ? s.name : id;
+  }
+  function allQ() { return D.questions.concat(store.custom); }
+  // 출처: base(기본 문제) · my(직접 입력) · imp:<묶음 이름>(가져온 문제)
+  function srcKey(q) { if (q.imp) return 'imp:' + (q.src || '가져온 문제'); if (q.custom) return 'my'; return 'base'; }
+  function srcLabel(k) { if (k === 'all') return '전체'; if (k === 'base') return '기본 문제'; if (k === 'my') return '내 문제'; return k.slice(4); }
+  function sourcesOf(ex) {
+    const cnt = {};
+    allQ().forEach(function (q) { if (q.exam === ex) { const k = srcKey(q); cnt[k] = (cnt[k] || 0) + 1; } });
+    const keys = Object.keys(cnt).sort(function (a, b) {
+      const rank = function (k) { return k === 'base' ? 0 : k === 'my' ? 1 : 2; };
+      return rank(a) - rank(b) || a.localeCompare(b, 'ko', { numeric: true });
+    });
+    return keys.map(function (k) { return { key: k, n: cnt[k] }; });
+  }
+  function pool(ex, sub, src) {
+    src = src || 'all';
+    return allQ().filter(function (q) {
+      return q.exam === ex && (!sub || sub === 'all' || q.subject === sub) && (src === 'all' || srcKey(q) === src);
+    });
+  }
+  function st(id) { return store.stats[id]; }
+  function inWrongNote(id) { const s = st(id); return !!(s && s.w > 0 && (s.streak || 0) < 2); }
+  function needsReview(id) { return inWrongNote(id) || !!store.marks[id]; }
+  function unseen(id) { return !st(id); }
+  function record(q, ok) {
+    const s = store.stats[q.id] || { n: 0, c: 0, w: 0, streak: 0 };
+    s.n += 1;
+    if (ok) { s.c += 1; s.streak = (s.streak || 0) + 1; } else { s.w += 1; s.streak = 0; }
+    s.t = Date.now();
+    store.stats[q.id] = s;
+    const k = today();
+    store.days[k] = (store.days[k] || 0) + 1;
+    save();
+  }
+  function makeItem(q, peek) {
+    return { q: q, order: shuffle(q.o.map(function (_, i) { return i; })), pick: null, peek: !!peek, hideExp: false, memoOpen: false };
+  }
+
+  /* ───────── 라우팅 ───────── */
+  const tabs = Array.prototype.slice.call(document.querySelectorAll('.tabbar [data-tab]'));
+  const R = {};
+  let session = null;   // 문제풀이(quiz/list) · 모의고사(mock)
+  let cardState = null;
+  let timerId = null;
+
+  function currentTab() { const h = (location.hash || '#home').slice(1); return R[h] ? h : 'home'; }
+  function route() {
+    const name = currentTab();
+    if (session && session.tab !== name) endSession();
+    tabs.forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-tab') === name); });
+    R[name]();
+    window.scrollTo(0, 0);
+  }
+  function rerender() { R[currentTab()](); }
+  function rerenderKeep() { const y = window.scrollY; rerender(); window.scrollTo(0, y); }
+  tabs.forEach(function (b) {
+    b.addEventListener('click', function () {
+      const t = b.getAttribute('data-tab');
+      if (currentTab() === t) { if (session) endSession(); route(); } else { location.hash = t; }
+    });
+  });
+  window.addEventListener('hashchange', route);
+  function endSession() {
+    if (timerId) { clearInterval(timerId); timerId = null; }
+    session = null;
+  }
+
+  /* ───────── 공통 조각 ───────── */
+  function examSeg(cur, act) {
+    return '<div class="seg" role="tablist">' + EXAM_IDS.map(function (ex) {
+      return '<button type="button" data-act="' + act + '" data-ex="' + ex + '" class="' + (ex === cur ? 'on' : '') + '">' + esc(examName(ex)) + '</button>';
+    }).join('') + '</div>';
+  }
+  function srcChips(ex, cur) {
+    const list = sourcesOf(ex);
+    if (list.length < 2) return '';
+    const total = list.reduce(function (a, b) { return a + b.n; }, 0);
+    return '<div class="muted">출처</div><div class="chips">' +
+      '<button class="chip' + (cur === 'all' ? ' on' : '') + '" data-act="pref-src" data-src="all">전체<span class="n">' + total + '</span></button>' +
+      list.map(function (s) {
+        return '<button class="chip' + (cur === s.key ? ' on' : '') + '" data-act="pref-src" data-src="' + esc(s.key) + '">' + esc(srcLabel(s.key)) + '<span class="n">' + s.n + '</span></button>';
+      }).join('') + '</div>';
+  }
+  function fixPrefSrc() {
+    const p = store.pref;
+    if (p.src !== 'all' && !sourcesOf(p.exam).some(function (s) { return s.key === p.src; })) p.src = 'all';
+  }
+  function currentWeek() {
+    const t = today();
+    const items = [];
+    D.plan.forEach(function (ph) { ph.items.forEach(function (it) { items.push({ ph: ph, it: it }); }); });
+    if (!items.length) return null;
+    if (t < items[0].it.start) return items[0];
+    for (let i = 0; i < items.length; i++) { if (items[i].it.start <= t && t <= items[i].it.end) return items[i]; }
+    return null;
+  }
+  function checkRow(key, who, text) {
+    if (!text) return '';
+    const done = !!store.plan[key];
+    return '<label class="check' + (done ? ' done' : '') + '"><input type="checkbox" data-act="plan-check" data-key="' + key + '"' + (done ? ' checked' : '') + '>' +
+      '<span class="who">' + who + '</span><span class="txt">' + esc(text) + '</span></label>';
+  }
+  function weekCard(it, isNow, withTitle) {
+    return '<section class="card' + (isNow ? ' now' : '') + '">' +
+      '<div class="week-title"><h2>' + (withTitle ? '이번 주 계획 · ' : '') + esc(it.label) + '</h2>' +
+      '<span class="muted">' + fmtDay(it.start) + ' ~ ' + fmtDay(it.end) + (isNow && !withTitle ? ' · <span class="now-badge">이번 주</span>' : '') + '</span></div>' +
+      checkRow(it.key + '-elec', '전기', it.elec) +
+      checkRow(it.key + '-energy', '에너지', it.energy) +
+      checkRow(it.key + '-check', '점검', it.check) +
+      '</section>';
+  }
+  function starBtn(q) {
+    const on = !!store.marks[q.id];
+    return '<button class="icon-btn star' + (on ? ' on' : '') + '" data-act="mark" data-id="' + esc(q.id) + '" aria-pressed="' + on + '" title="다시 볼 문제">' + (on ? '★' : '☆') + '</button>';
+  }
+  function metaLine(q, idxText) {
+    return '<div class="quiz-head"><div class="row"><span class="pill">' + esc(examName(q.exam) + ' · ' + subjName(q.exam, q.subject)) + '</span>' +
+      (q.src ? '<span class="src-tag">' + esc(q.src) + '</span>' : (q.custom ? '<span class="src-tag">내 문제</span>' : '')) + '</div>' +
+      '<div class="row">' + (idxText ? '<span class="muted">' + idxText + '</span>' : '') + starBtn(q) + '</div></div>';
+  }
+  // 보기 목록. reveal: 정답 표시 여부, actName: 누를 때 동작, extra: 추가 속성
+  function optsHtml(it, reveal, actName, extra) {
+    const q = it.q;
+    const answered = it.pick !== null;
+    return '<div class="opts">' + it.order.map(function (oi, k) {
+      let cls = 'opt';
+      if (reveal) { if (oi === q.a) cls += ' correct'; else if (answered && oi === it.pick) cls += ' wrong'; }
+      else if (oi === it.pick) cls += ' sel';
+      return '<button class="' + cls + '" data-act="' + actName + '" data-k="' + k + '"' + (extra || '') + (reveal ? ' disabled' : '') + '><span class="num">' + (k + 1) + '</span><span>' + fmt(q.o[oi]) + '</span></button>';
+    }).join('') + '</div>';
+  }
+  function explainHtml(it) {
+    const q = it.q;
+    const answered = it.pick !== null;
+    let head;
+    if (!answered) head = '<strong class="info-h">정답</strong>' + fmt(q.o[q.a]);
+    else head = it.pick === q.a ? '<strong>정답</strong>' : '<strong>오답</strong>' + '<span class="muted">정답: </span>' + fmt(q.o[q.a]);
+    const cls = !answered ? 'info' : (it.pick === q.a ? 'ok' : 'ng');
+    const body = q.e ? fmt(q.e) : '<span class="muted">해설이 없습니다. 교재 해설을 보고 메모에 적어 두세요.</span>';
+    return '<div class="explain ' + cls + '"><div class="exp-head">' + head + '</div><div class="exp-body">' + body + '</div></div>';
+  }
+  function memoHtml(it, idxAttr) {
+    const q = it.q;
+    const note = store.notes[q.id] || '';
+    let h = '';
+    if (note && !it.memoOpen) h += '<div class="memo"><span class="muted">내 메모</span><div>' + fmt(note) + '</div></div>';
+    if (it.memoOpen) h += '<textarea class="memo-edit" data-input="memo" data-id="' + esc(q.id) + '" placeholder="외울 점이나 교재 해설을 적어 두세요.">' + esc(note) + '</textarea>';
+    return h;
+  }
+
+  /* ───────── 홈 ───────── */
+  R.home = function () {
+    let h = '';
+    const up = D.ddays.filter(function (d) { return daysUntil(d.date) >= 0; }).slice(0, 3);
+    h += '<section class="card"><h2>다가오는 일정</h2>' + (up.length ? up.map(function (d) {
+      const n = daysUntil(d.date);
+      return '<div class="dday"><span>' + esc(d.label) + '<br><span class="muted">' + fmtDay(d.date) + '</span></span><b>' + (n === 0 ? 'D-DAY' : 'D-' + n) + '</b></div>';
+    }).join('') : '<p class="empty">남은 일정이 없습니다.</p>') + '</section>';
+
+    const reviewN = allQ().filter(function (q) { return needsReview(q.id); }).length;
+    h += '<section class="card"><h2>틈새 5분</h2><p class="muted">틀린 문제·★ 문제와 안 푼 문제를 먼저 골라 5문제씩 냅니다.</p>' +
+      '<div class="grid2"><button class="btn primary" data-act="quick" data-ex="elec">전기 5문제</button>' +
+      '<button class="btn primary" data-act="quick" data-ex="energy">에너지 5문제</button></div>' +
+      '<button class="btn block" data-act="wrong-all"' + (reviewN ? '' : ' disabled') + '>오답노트·★ 다시 풀기 (' + reviewN + ')</button>' +
+      '<p class="muted" style="margin-top:10px">오늘 푼 문제 ' + (store.days[today()] || 0) + '개</p></section>';
+
+    const w = currentWeek();
+    if (w) h += weekCard(w.it, true, true);
+
+    h += '<section class="card"><h2>과목별 진도</h2>' + EXAM_IDS.map(function (ex) {
+      return '<h3>' + esc(examName(ex)) + '</h3>' + subjects(ex).map(function (s) {
+        const qs = pool(ex, s.id);
+        let seen = 0, n = 0, c = 0;
+        qs.forEach(function (q) { const x = st(q.id); if (x) { seen++; n += x.n; c += x.c; } });
+        return '<div class="stat-row"><div class="between"><span>' + esc(s.name) + '</span><span class="muted">' + seen + '/' + qs.length + ' 풀이 · 정답률 ' + (n ? pct(c, n) + '%' : '-') + '</span></div>' +
+          '<div class="bar"><div style="width:' + pct(seen, qs.length) + '%"></div></div></div>';
+      }).join('');
+    }).join('') + '</section>';
+    view.innerHTML = h;
+  };
+
+  /* ───────── 문제풀이 ───────── */
+  const MODES = [
+    { id: 'random', name: '랜덤 10문제' },
+    { id: 'unseen', name: '안 푼 문제' },
+    { id: 'wrong', name: '오답노트·★' },
+    { id: 'all', name: '전체' }
+  ];
+  function filtered(ex, sub, src, mode) {
+    const qs = pool(ex, sub, src);
+    if (mode === 'unseen') return qs.filter(function (q) { return unseen(q.id); });
+    if (mode === 'wrong') return qs.filter(function (q) { return needsReview(q.id); });
+    return qs;
+  }
+  function buildList(ex, sub, src, mode) {
+    const qs = shuffle(filtered(ex, sub, src, mode));
+    if (mode === 'random') return qs.slice(0, 10);
+    if (mode === 'unseen') return qs.slice(0, 20);
+    return qs;
+  }
+  function startQuiz(list, title) {
+    if (!list.length) { toast('해당하는 문제가 없습니다.'); return; }
+    endSession();
+    const peek = store.pref.reveal === 'always';
+    session = { tab: 'quiz', layout: 'one', title: title, items: list.map(function (q) { return makeItem(q, peek); }), i: 0, done: false };
+    if (currentTab() !== 'quiz') location.hash = 'quiz'; else R.quiz();
+  }
+  function startList() {
+    const p = store.pref;
+    const list = filtered(p.exam, p.sub, p.src, p.mode === 'random' ? 'all' : p.mode);
+    if (!list.length) { toast('해당하는 문제가 없습니다.'); return; }
+    endSession();
+    session = { tab: 'quiz', layout: 'list', items: list.map(function (q) { const it = makeItem(q, false); it.show = p.listShow; return it; }), page: 0, size: 20 };
+    R.quiz();
+    window.scrollTo(0, 0);
+  }
+  R.quiz = function () {
+    if (session && session.tab === 'quiz') {
+      if (session.layout === 'list') return listView();
+      if (session.done) return quizResult();
+      return quizItem();
+    }
+    fixPrefSrc();
+    const p = store.pref;
+    let h = '<section class="card"><h1>문제풀이</h1>' + examSeg(p.exam, 'pref-exam');
+    h += srcChips(p.exam, p.src);
+    const all = pool(p.exam, 'all', p.src);
+    h += '<div class="muted">과목</div><div class="chips">' +
+      '<button class="chip' + (p.sub === 'all' ? ' on' : '') + '" data-act="pref-sub" data-sub="all">전체<span class="n">' + all.length + '</span></button>' +
+      subjects(p.exam).map(function (s) {
+        return '<button class="chip' + (p.sub === s.id ? ' on' : '') + '" data-act="pref-sub" data-sub="' + s.id + '">' + esc(s.name) + '<span class="n">' + pool(p.exam, s.id, p.src).length + '</span></button>';
+      }).join('') + '</div>';
+    const qs = pool(p.exam, p.sub, p.src);
+    const cnt = {
+      random: Math.min(10, qs.length),
+      unseen: Math.min(20, qs.filter(function (q) { return unseen(q.id); }).length),
+      wrong: qs.filter(function (q) { return needsReview(q.id); }).length,
+      all: qs.length
+    };
+    h += '<div class="muted">방식</div><div class="chips">' + MODES.map(function (m) {
+      return '<button class="chip' + (p.mode === m.id ? ' on' : '') + '" data-act="pref-mode" data-mode="' + m.id + '">' + m.name + '<span class="n">' + cnt[m.id] + '</span></button>';
+    }).join('') + '</div>';
+    h += '<label class="switch"><input type="checkbox" data-act="pref-reveal"' + (p.reveal === 'always' ? ' checked' : '') + '><span>정답·해설을 처음부터 펼쳐 두기</span></label>';
+    h += '<button class="btn primary block" data-act="start-quiz"' + (cnt[p.mode] ? '' : ' disabled') + '>' + cnt[p.mode] + '문제 풀기</button>';
+    const listN = filtered(p.exam, p.sub, p.src, p.mode === 'random' ? 'all' : p.mode).length;
+    h += '<button class="btn block" data-act="start-list"' + (listN ? '' : ' disabled') + '>목록으로 보기 (' + listN + '문제, 정답·해설 함께)</button>';
+    h += '<p class="muted" style="margin-top:10px">풀다가 언제든 "정답·해설 보기"로 확인하고 "숨기기"로 가릴 수 있습니다. 해설을 먼저 본 문제는 채점하지 않습니다. 틀린 문제와 ★ 표시한 문제는 오답노트에 모입니다. PC에서는 숫자키 1~4, Enter로 넘어갑니다.</p>';
+    if (D.exams[p.exam].note) h += '<p class="muted">' + esc(D.exams[p.exam].note) + '</p>';
+    h += '</section>';
+    view.innerHTML = h;
+  };
+  function quizItem() {
+    const it = session.items[session.i];
+    const answered = it.pick !== null;
+    const reveal = answered || it.peek;
+    const showExp = answered ? !it.hideExp : it.peek;
+    let h = '<section class="card">';
+    h += metaLine(it.q, (session.i + 1) + ' / ' + session.items.length);
+    h += '<div class="progress"><div style="width:' + pct(session.i + (answered ? 1 : 0), session.items.length) + '%"></div></div>';
+    h += '<div class="q">' + fmt(it.q.q) + '</div>';
+    h += optsHtml(it, reveal, 'pick');
+    if (showExp) h += explainHtml(it);
+    h += memoHtml(it);
+    h += '<div class="tool-row">';
+    if (!answered && !it.peek) h += '<button class="btn" data-act="peek">정답·해설 보기</button>';
+    else if (!answered && it.peek) h += '<button class="btn" data-act="unpeek">숨기고 풀기</button>';
+    else h += '<button class="btn" data-act="toggle-exp">' + (it.hideExp ? '해설 보기' : '해설 숨기기') + '</button>';
+    h += '<button class="btn" data-act="memo-toggle">' + (it.memoOpen ? '메모 닫기' : '메모') + '</button></div>';
+    if (reveal) h += '<button class="btn primary block" data-act="next">' + (session.i + 1 < session.items.length ? '다음 문제' : '결과 보기') + '</button>';
+    else h += '<button class="btn ghost block" data-act="skip">건너뛰기</button>';
+    h += '<button class="btn ghost block" data-act="quit">그만하기</button></section>';
+    view.innerHTML = h;
+  }
+  function quizResult() {
+    const items = session.items.filter(function (it) { return it.pick !== null; });
+    const ok = items.filter(function (it) { return it.pick === it.q.a; }).length;
+    const wrong = items.filter(function (it) { return it.pick !== it.q.a; });
+    const peeked = session.items.filter(function (it) { return it.pick === null; }).length;
+    let h = '<section class="card"><h1>결과</h1><div class="big-num">' + ok + ' / ' + items.length + '</div><p class="muted">정답률 ' + pct(ok, items.length) + '%' + (peeked ? ' · 채점 안 한 문제(해설 먼저 봄·건너뜀) ' + peeked : '') + '</p>';
+    h += '<div class="grid2" style="margin-top:12px">' +
+      '<button class="btn primary" data-act="retry-wrong"' + (wrong.length ? '' : ' disabled') + '>틀린 문제 다시 (' + wrong.length + ')</button>' +
+      '<button class="btn" data-act="quit">처음으로</button></div></section>';
+    if (wrong.length) h += '<section class="card"><h2>틀린 문제</h2>' + wrong.map(reviewHtml).join('') + '</section>';
+    view.innerHTML = h;
+  }
+  function reviewHtml(it) {
+    const q = it.q;
+    return '<div class="review"><span class="muted">' + esc(subjName(q.exam, q.subject)) + (q.src ? ' · ' + esc(q.src) : '') + '</span><div class="q">' + fmt(q.q) + '</div>' +
+      '<div class="ans"><span class="pass">정답</span> ' + fmt(q.o[q.a]) + (it.pick !== null && it.pick !== q.a ? '<br><span class="fail">내 답</span> ' + fmt(q.o[it.pick]) : (it.pick === null ? '<br><span class="fail">미응답</span>' : '')) + '</div>' +
+      '<div class="explain ng"><div class="exp-body">' + (q.e ? fmt(q.e) : '<span class="muted">해설 없음</span>') + '</div></div></div>';
+  }
+
+  /* 목록 보기: 기출 책처럼 문제·정답·해설을 넘겨 보며 가렸다 펼쳤다 한다 */
+  function listView() {
+    const s = session;
+    const n = s.items.length;
+    const pages = Math.ceil(n / s.size);
+    if (s.page >= pages) s.page = pages - 1;
+    const from = s.page * s.size, to = Math.min(n, from + s.size);
+    let h = '<section class="card sticky-tools"><div class="between"><h1 style="margin:0">목록 보기</h1><button class="btn ghost" data-act="quit">닫기</button></div>' +
+      '<p class="muted">' + (from + 1) + '–' + to + ' / ' + n + '문제 · 보기를 누르면 바로 채점합니다.</p>' +
+      '<div class="grid2"><button class="btn" data-act="list-all" data-show="1">정답 모두 보기</button><button class="btn" data-act="list-all" data-show="0">모두 숨기기</button></div></section>';
+    for (let i = from; i < to; i++) {
+      const it = s.items[i];
+      const answered = it.pick !== null;
+      const reveal = it.show || answered;
+      h += '<section class="card list-item" id="li-' + i + '">';
+      h += metaLine(it.q, (i + 1) + '번');
+      h += '<div class="q">' + fmt(it.q.q) + '</div>';
+      h += optsHtml(it, reveal, 'lpick', ' data-i="' + i + '"');
+      if (it.show) h += explainHtml(it);
+      h += memoHtml(it);
+      h += '<div class="tool-row"><button class="btn" data-act="list-toggle" data-i="' + i + '">' + (it.show ? '숨기기' : '정답·해설 보기') + '</button>' +
+        '<button class="btn" data-act="memo-toggle" data-i="' + i + '">' + (it.memoOpen ? '메모 닫기' : '메모') + '</button></div>';
+      h += '</section>';
+    }
+    if (pages > 1) {
+      h += '<div class="nav-row"><button class="btn" data-act="list-page" data-d="-1"' + (s.page === 0 ? ' disabled' : '') + '>이전 ' + s.size + '</button>' +
+        '<span class="muted page-no">' + (s.page + 1) + ' / ' + pages + '</span>' +
+        '<button class="btn" data-act="list-page" data-d="1"' + (s.page + 1 >= pages ? ' disabled' : '') + '>다음 ' + s.size + '</button></div>';
+    }
+    view.innerHTML = h;
+  }
+
+  /* ───────── 모의고사 ───────── */
+  const SEC_PER_Q = 90; // 실제 시험과 같은 문항당 1분 30초
+  function mockPer(src) {
+    const p = store.pref.mockPer;
+    if (p === 10 || p === 20) return p;
+    return src && src.indexOf('imp:') === 0 ? 20 : 10; // 고르지 않았으면: 가져온 회차 20, 그 밖 10
+  }
+  function mockPlan(ex, src) {
+    const per = mockPer(src);
+    return subjects(ex).map(function (s) { return { s: s, n: Math.min(per, pool(ex, s.id, src).length) }; });
+  }
+  R.mock = function () {
+    if (session && session.tab === 'mock') { if (session.done) return mockResult(); return mockItem(); }
+    fixPrefSrc();
+    const ex = store.pref.exam, src = store.pref.src;
+    const plan = mockPlan(ex, src);
+    const total = plan.reduce(function (a, b) { return a + b.n; }, 0);
+    const per = mockPer(src);
+    let h = '<section class="card"><h1>CBT 모의고사</h1>' + examSeg(ex, 'pref-exam') + srcChips(ex, src);
+    h += '<div class="seg"><button type="button" data-act="mock-per" data-n="10" class="' + (per === 10 ? 'on' : '') + '">과목당 10문항</button>' +
+      '<button type="button" data-act="mock-per" data-n="20" class="' + (per === 20 ? 'on' : '') + '">과목당 20문항(실전)</button></div>';
+    h += '<table class="tbl"><thead><tr><th>과목</th><th class="num">문항</th></tr></thead><tbody>' + plan.map(function (p) {
+      return '<tr><td>' + esc(p.s.name) + '</td><td class="num">' + p.n + '</td></tr>';
+    }).join('') + '<tr><th>합계 · 제한시간</th><th class="num">' + total + '문항 · ' + Math.round(total * SEC_PER_Q / 60) + '분</th></tr></tbody></table>';
+    h += '<p class="muted" style="margin-top:10px">과목마다 40점 이상, 전체 평균 60점 이상이면 합격으로 판정합니다. 과목당 20문항은 실제 시험과 같은 분량이고(문제가 모자란 과목은 있는 만큼), 짧게 볼 때는 10문항을 고르세요. 답은 제출한 뒤에 보여 주고, 다른 메뉴로 나가면 모의고사가 끝납니다.</p>';
+    h += '<button class="btn primary block" data-act="start-mock"' + (total ? '' : ' disabled') + '>시작</button></section>';
+    const hist = store.mocks.filter(function (m) { return m.ex === ex; }).slice(-5).reverse();
+    if (hist.length) {
+      h += '<section class="card"><h2>최근 기록</h2><table class="tbl"><tbody>' + hist.map(function (m) {
+        return '<tr><td>' + esc(m.date) + (m.src && m.src !== 'all' ? '<br><span class="muted">' + esc(srcLabel(m.src)) + '</span>' : '') + '</td><td class="num">평균 ' + m.avg + '점</td><td class="num ' + (m.pass ? 'pass' : 'fail') + '">' + (m.pass ? '합격' : '불합격') + '</td></tr>';
+      }).join('') + '</tbody></table></section>';
+    }
+    view.innerHTML = h;
+  };
+  function startMock() {
+    const ex = store.pref.exam, src = store.pref.src;
+    const items = [];
+    mockPlan(ex, src).forEach(function (p) { shuffle(pool(ex, p.s.id, src)).slice(0, p.n).forEach(function (q) { items.push(makeItem(q, false)); }); });
+    if (!items.length) return;
+    endSession();
+    session = { tab: 'mock', ex: ex, src: src, items: items, i: 0, done: false, endsAt: Date.now() + items.length * SEC_PER_Q * 1000 };
+    timerId = setInterval(tickMock, 1000);
+    R.mock();
+  }
+  function remainText() {
+    const left = Math.max(0, Math.round((session.endsAt - Date.now()) / 1000));
+    return { left: left, text: Math.floor(left / 60) + ':' + pad(left % 60) };
+  }
+  function tickMock() {
+    if (!session || session.tab !== 'mock' || session.done) return;
+    const r = remainText();
+    const el = document.getElementById('timer');
+    if (el) { el.textContent = r.text; el.classList.toggle('low', r.left <= 300); }
+    if (r.left <= 0) { toast('시간이 끝나 자동 제출했습니다.'); submitMock(); }
+  }
+  function mockItem() {
+    const it = session.items[session.i];
+    const q = it.q;
+    const answered = session.items.filter(function (x) { return x.pick !== null; }).length;
+    const r = remainText();
+    let h = '<section class="card">';
+    h += '<div class="between"><span class="pill">' + esc(subjName(q.exam, q.subject)) + '</span><span id="timer" class="timer' + (r.left <= 300 ? ' low' : '') + '">' + r.text + '</span></div>';
+    h += '<p class="muted">' + (session.i + 1) + ' / ' + session.items.length + ' · 답한 문항 ' + answered + '</p>';
+    h += '<div class="q">' + fmt(q.q) + '</div>';
+    h += optsHtml(it, false, 'pick');
+    h += '<div class="nav-row"><button class="btn" data-act="mprev"' + (session.i === 0 ? ' disabled' : '') + '>이전</button>' +
+      (session.i + 1 < session.items.length ? '<button class="btn primary" data-act="mnext">다음</button>' : '<button class="btn primary" data-act="msubmit">제출</button>') + '</div>';
+    h += '<details><summary>문항 이동 · 제출</summary><div class="qnav">' + session.items.map(function (x, k) {
+      return '<button data-act="mjump" data-k="' + k + '" class="' + (x.pick !== null ? 'done' : '') + (k === session.i ? ' cur' : '') + '">' + (k + 1) + '</button>';
+    }).join('') + '</div><button class="btn block" data-act="msubmit">지금 제출 (미응답 ' + (session.items.length - answered) + ')</button></details>';
+    h += '</section>';
+    view.innerHTML = h;
+  }
+  function submitMock() {
+    if (!session || session.done) return;
+    if (timerId) { clearInterval(timerId); timerId = null; }
+    session.done = true;
+    const bySub = {};
+    session.items.forEach(function (it) {
+      const k = it.q.subject;
+      bySub[k] = bySub[k] || { c: 0, t: 0 };
+      bySub[k].t += 1;
+      if (it.pick !== null) record(it.q, it.pick === it.q.a);
+      if (it.pick === it.q.a) bySub[k].c += 1;
+    });
+    const rows = subjects(session.ex).filter(function (s) { return bySub[s.id]; }).map(function (s) {
+      return { id: s.id, name: s.name, c: bySub[s.id].c, t: bySub[s.id].t, score: pct(bySub[s.id].c, bySub[s.id].t) };
+    });
+    const avg = rows.length ? Math.round(rows.reduce(function (a, r) { return a + r.score; }, 0) / rows.length) : 0;
+    const pass = rows.length > 0 && avg >= 60 && rows.every(function (r) { return r.score >= 40; });
+    session.result = { rows: rows, avg: avg, pass: pass };
+    store.mocks.push({ ex: session.ex, src: session.src, date: today(), avg: avg, pass: pass, subj: rows.map(function (r) { return { id: r.id, score: r.score }; }) });
+    if (store.mocks.length > 50) store.mocks = store.mocks.slice(-50);
+    save();
+    if (currentTab() === 'mock') R.mock();
+  }
+  function mockResult() {
+    const r = session.result;
+    let h = '<section class="card"><h1>모의고사 결과</h1><div class="result-big ' + (r.pass ? 'pass' : 'fail') + '">' + (r.pass ? '합격' : '불합격') + '</div><p class="muted">평균 ' + r.avg + '점 · 과목당 40점 미만은 과락</p>';
+    h += '<table class="tbl" style="margin-top:8px"><thead><tr><th>과목</th><th class="num">정답</th><th class="num">점수</th></tr></thead><tbody>' + r.rows.map(function (x) {
+      return '<tr><td>' + esc(x.name) + '</td><td class="num">' + x.c + '/' + x.t + '</td><td class="num' + (x.score < 40 ? ' tag-ng' : '') + '">' + x.score + (x.score < 40 ? ' 과락' : '') + '</td></tr>';
+    }).join('') + '</tbody></table>';
+    h += '<div class="grid2" style="margin-top:12px"><button class="btn primary" data-act="retry-wrong">틀린 문제 다시</button><button class="btn" data-act="quit">처음으로</button></div></section>';
+    const wrong = session.items.filter(function (it) { return it.pick !== it.q.a; });
+    if (wrong.length) h += '<section class="card"><h2>틀린 문제 · 미응답 (' + wrong.length + ')</h2>' + wrong.map(reviewHtml).join('') + '</section>';
+    view.innerHTML = h;
+  }
+
+  /* ───────── 암기 카드 ───────── */
+  function buildCards() {
+    const p = store.pref;
+    let list = D.cards.filter(function (c) { return c.exam === p.exam && (p.cardSub === undefined || p.cardSub === 'all' || c.subject === p.cardSub); });
+    if (p.cardUnknown) list = list.filter(function (c) { return store.cards[c.id] !== 'known'; });
+    cardState = { key: p.exam + '|' + (p.cardSub || 'all') + '|' + (p.cardUnknown ? 1 : 0), list: list, i: 0, flipped: false };
+  }
+  R.cards = function () {
+    const p = store.pref;
+    if (p.cardSub === undefined) p.cardSub = 'all';
+    const key = p.exam + '|' + p.cardSub + '|' + (p.cardUnknown ? 1 : 0);
+    if (!cardState || cardState.key !== key) buildCards();
+    const all = D.cards.filter(function (c) { return c.exam === p.exam; });
+    const known = all.filter(function (c) { return store.cards[c.id] === 'known'; }).length;
+    let h = '<section class="card"><h1>암기 카드</h1>' + examSeg(p.exam, 'pref-exam');
+    h += '<div class="chips"><button class="chip' + (p.cardSub === 'all' ? ' on' : '') + '" data-act="card-sub" data-sub="all">전체</button>' +
+      subjects(p.exam).map(function (s) { return '<button class="chip' + (p.cardSub === s.id ? ' on' : '') + '" data-act="card-sub" data-sub="' + s.id + '">' + esc(s.name) + '</button>'; }).join('') +
+      '<button class="chip' + (p.cardUnknown ? ' on' : '') + '" data-act="card-unknown">모르는 카드만</button></div>';
+    h += '<p class="muted">외운 카드 ' + known + ' / ' + all.length + '</p>';
+    const listMode = p.cardView === 'list';
+    h += '<div class="seg"><button type="button" data-act="card-view" data-v="one" class="' + (listMode ? '' : 'on') + '">한 장씩</button>' +
+      '<button type="button" data-act="card-view" data-v="list" class="' + (listMode ? 'on' : '') + '">공식 노트</button></div>';
+    const cs = cardState;
+    if (!cs.list.length) {
+      h += '<p class="empty">' + (p.cardUnknown ? '모르는 카드가 없습니다. 잘하셨어요.' : '카드가 없습니다.') + '</p></section>';
+      view.innerHTML = h; return;
+    }
+    if (listMode) { view.innerHTML = h + noteListHtml(cs, p); return; }
+    if (cs.i >= cs.list.length) cs.i = 0;
+    const c = cs.list[cs.i];
+    h += '<div class="flash" data-act="flip" role="button" tabindex="0" aria-label="카드 뒤집기">' +
+      '<span class="muted">' + esc(subjName(c.exam, c.subject)) + ' · ' + (cs.i + 1) + '/' + cs.list.length + (store.cards[c.id] === 'known' ? ' · 외움' : '') + '</span>' +
+      (cs.flipped ? '<div class="front" style="font-size:15px;color:var(--muted)">' + fmt(c.front) + '</div><div class="back">' + fmt(c.back) + '</div>'
+        : '<div class="front">' + fmt(c.front) + '</div><div class="hint">눌러서 뒤집기</div>') + '</div>';
+    h += '<div class="grid2" style="margin-top:10px"><button class="btn" data-act="card-again">다시 볼게요</button><button class="btn primary" data-act="card-known">외웠어요</button></div>';
+    h += '<div class="nav-row"><button class="btn ghost" data-act="card-prev">이전</button><button class="btn ghost" data-act="card-shuffle">섞기</button><button class="btn ghost" data-act="card-next">다음</button></div>';
+    h += '</section>';
+    view.innerHTML = h;
+  };
+  /* 공식 노트: 고른 과목의 카드를 한 화면에 모아 본다. 줄을 누르면 답을 가리거나 보인다. */
+  function noteListHtml(cs, p) {
+    const showAll = p.noteShow !== false;
+    const flip = cs.noteFlip || (cs.noteFlip = {});
+    let h = '<div class="grid2"><button class="btn" data-act="note-all" data-show="1">답 모두 보기</button>' +
+      '<button class="btn" data-act="note-all" data-show="0">답 모두 가리기</button></div>' +
+      '<p class="muted" style="margin:10px 0 0">' + cs.list.length + '개 · 항목을 누르면 답이 보였다 가려집니다.</p></section>';
+    h += '<section class="card notes">' + cs.list.map(function (c) {
+      const show = showAll !== !!flip[c.id];
+      const known = store.cards[c.id] === 'known';
+      return '<div class="note-row' + (known ? ' known' : '') + '" data-act="note-flip" data-id="' + esc(c.id) + '" role="button" tabindex="0" aria-expanded="' + show + '">' +
+        '<div class="note-head"><span class="note-front">' + fmt(c.front) + '</span>' +
+        '<button type="button" class="note-mark' + (known ? ' on' : '') + '" data-act="note-known" data-id="' + esc(c.id) + '" aria-pressed="' + known + '">' + (known ? '✓ 외움' : '외웠어요') + '</button></div>' +
+        (p.cardSub === 'all' ? '<div class="note-sub">' + esc(subjName(c.exam, c.subject)) + '</div>' : '') +
+        (show ? '<div class="note-back">' + fmt(c.back) + '</div>' : '<div class="note-hint">눌러서 답 보기</div>') +
+        '</div>';
+    }).join('') + '</section>';
+    return h;
+  }
+  function cardsKeep() { const y = window.scrollY; R.cards(); window.scrollTo(0, y); }
+  function cardMove(d) {
+    const cs = cardState;
+    if (!cs || !cs.list.length) return;
+    cs.i = (cs.i + d + cs.list.length) % cs.list.length;
+    cs.flipped = false;
+    R.cards();
+  }
+
+  /* ───────── 계획 ───────── */
+  R.plan = function (keepScroll) {
+    let total = 0, done = 0;
+    D.plan.forEach(function (ph) { ph.items.forEach(function (it) {
+      ['elec', 'energy', 'check'].forEach(function (w) { if (it[w]) { total++; if (store.plan[it.key + '-' + w]) done++; } });
+    }); });
+    const cur = currentWeek();
+    let h = '<section class="card"><h1>학습 계획</h1><p class="muted">체크 ' + done + ' / ' + total + ' (' + pct(done, total) + '%) · 이번 주는 파란 테두리로 표시됩니다.</p><div class="bar"><div style="width:' + pct(done, total) + '%"></div></div></section>';
+    D.plan.forEach(function (ph) {
+      h += '<h2 style="margin:18px 4px 10px">' + esc(ph.title) + '</h2>';
+      ph.items.forEach(function (it) { h += weekCard(it, !!(cur && cur.it.key === it.key), false); });
+    });
+    view.innerHTML = h;
+    if (cur && keepScroll !== true) {
+      const el = view.querySelector('.card.now');
+      if (el && el.scrollIntoView) setTimeout(function () { el.scrollIntoView({ block: 'center' }); }, 0);
+    }
+  };
+
+  /* ───────── 문제 묶음 가져오기 (엑셀 붙여넣기 · CSV · JSON) ───────── */
+  const IMPORT_COLS = ['시험', '과목', '출처', '문제', '보기1', '보기2', '보기3', '보기4', '정답', '해설'];
+  const EXAM_ALIASES = { '전기기사': 'elec', '전기': 'elec', 'elec': 'elec', '에너지관리기사': 'energy', '에너지관리': 'energy', '에너지': 'energy', 'energy': 'energy' };
+  const SUBJ_ALIASES = {
+    elec: { '전기자기학': 'emag', '자기학': 'emag', '전력공학': 'power', '전기기기': 'machine', '회로이론및제어공학': 'circuit', '회로이론': 'circuit', '제어공학': 'circuit', '전기설비기술기준': 'kec', '전기설비기술기준및판단기준': 'kec', '기술기준': 'kec', 'kec': 'kec' },
+    energy: { '열및에너지관리': 'heat', '열역학': 'heat', '열설비설계': 'heat', '연소설비': 'comb', '연소공학': 'comb', '열설비운영관리': 'oper', '계측방법': 'oper', '열설비안전및관계법규': 'law', '열설비재료및관계법규': 'law', '관계법규': 'law', '법규': 'law' }
+  };
+  const ANSWER_MAP = { '1': 0, '2': 1, '3': 2, '4': 3, '①': 0, '②': 1, '③': 2, '④': 3, '가': 0, '나': 1, '다': 2, '라': 3, 'a': 0, 'b': 1, 'c': 2, 'd': 3 };
+  let importReport = '';
+
+  function mapExam(s) { return EXAM_ALIASES[normKey(s)] || null; }
+  function mapSubject(ex, s) {
+    const k = normKey(s);
+    if (!k || !D.exams[ex]) return null;
+    if (subjects(ex).some(function (x) { return x.id === k; })) return k;
+    if (SUBJ_ALIASES[ex] && SUBJ_ALIASES[ex][k]) return SUBJ_ALIASES[ex][k];
+    const byName = subjects(ex).filter(function (x) { return normKey(x.name) === k; })[0];
+    return byName ? byName.id : null;
+  }
+  function mapAnswer(s) {
+    const k = normKey(s).replace(/[번.()]/g, '');
+    return ANSWER_MAP[k] !== undefined ? ANSWER_MAP[k] : null;
+  }
+  // 따옴표·줄바꿈을 지원하는 CSV/TSV 파서. 엑셀에서 복사해 붙이면 탭 구분이 된다.
+  function parseDelimited(text) {
+    text = String(text).replace(/^﻿/, '');
+    const first = text.split(/\r?\n/, 1)[0] || '';
+    const delim = first.indexOf('\t') >= 0 ? '\t' : ',';
+    const rows = []; let row = []; let field = ''; let inQ = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charAt(i);
+      if (inQ) {
+        if (c === '"') { if (text.charAt(i + 1) === '"') { field += '"'; i++; } else inQ = false; }
+        else field += c;
+      } else if (c === '"' && field === '') { inQ = true; }
+      else if (c === delim) { row.push(field); field = ''; }
+      else if (c === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
+      else if (c !== '\r') { field += c; }
+    }
+    if (field !== '' || row.length) { row.push(field); rows.push(row); }
+    return rows.filter(function (r) { return r.some(function (x) { return String(x).trim() !== ''; }); });
+  }
+  function rowToQuestion(r) {
+    const ex = mapExam(r[0]);
+    if (!ex) return { err: '시험 이름(전기기사/에너지관리기사)을 알 수 없음' };
+    const sub = mapSubject(ex, r[1]);
+    if (!sub) return { err: '과목 이름을 알 수 없음: ' + (r[1] || '(빈칸)') };
+    const q = String(r[3] || '').trim();
+    const o = [4, 5, 6, 7].map(function (i) { return String(r[i] || '').trim(); });
+    const a = mapAnswer(r[8]);
+    if (!q) return { err: '문제 칸이 비어 있음' };
+    if (o.some(function (x) { return !x; })) return { err: '보기 4개 중 빈칸 있음' };
+    if (a === null) return { err: '정답은 1~4로 적어야 함' };
+    return { q: { exam: ex, subject: sub, src: String(r[2] || '').trim() || '가져온 문제', q: q, o: o, a: a, e: String(r[9] || '').trim() } };
+  }
+  function objToQuestion(x) {
+    if (!x || typeof x !== 'object') return { err: '형식이 다름' };
+    const ex = D.exams[x.exam] ? x.exam : mapExam(x.exam || x['시험']);
+    if (!ex) return { err: '시험 이름을 알 수 없음' };
+    const sub = mapSubject(ex, x.subject || x['과목']);
+    if (!sub) return { err: '과목 이름을 알 수 없음' };
+    const o = Array.isArray(x.o) ? x.o.map(function (s) { return String(s).trim(); }) : [];
+    let a = typeof x.a === 'number' ? x.a : (x.answer !== undefined ? mapAnswer(x.answer) : null);
+    if (o.length !== 4 || o.some(function (s) { return !s; })) return { err: '보기는 4개여야 함' };
+    if (a === null || a < 0 || a > 3) return { err: '정답 형식이 다름' };
+    if (!x.q) return { err: '문제 칸이 비어 있음' };
+    return { q: { exam: ex, subject: sub, src: String(x.src || x['출처'] || '가져온 문제').trim(), q: String(x.q).trim(), o: o, a: a, e: String(x.e || '').trim() } };
+  }
+  function importItems(results, origin) {
+    const exists = {};
+    store.custom.forEach(function (q) { exists[q.exam + '|' + normKey(q.q) + '|' + normKey(q.o[0])] = true; });
+    const stamp = Date.now().toString(36);
+    let added = 0, dup = 0;
+    const errs = [];
+    const bySrc = {};
+    results.forEach(function (res, i) {
+      if (res.skip) return;
+      if (res.err) { errs.push((res.line || i + 1) + '행: ' + res.err); return; }
+      const q = res.q;
+      const k = q.exam + '|' + normKey(q.q) + '|' + normKey(q.o[0]);
+      if (exists[k]) { dup++; return; }
+      exists[k] = true;
+      q.id = 'imp-' + stamp + '-' + (added + 1);
+      q.imp = true;
+      store.custom.push(q);
+      bySrc[q.src] = (bySrc[q.src] || 0) + 1;
+      added++;
+    });
+    if (added && !save()) {
+      store.custom = store.custom.filter(function (q) { return q.id.indexOf('imp-' + stamp + '-') !== 0; });
+      importReport = '<strong class="fail">저장 공간이 부족해 가져오지 못했습니다.</strong> 묶음을 나눠서 가져오거나 쓰지 않는 묶음을 지우세요.';
+      return;
+    }
+    importReport = '<strong>' + origin + '</strong>에서 ' + added + '문제를 가져왔습니다' +
+      (Object.keys(bySrc).length ? ' (' + Object.keys(bySrc).map(function (s) { return esc(s) + ' ' + bySrc[s]; }).join(', ') + ')' : '') + '.' +
+      (dup ? '<br>이미 있는 문제 ' + dup + '개는 건너뛰었습니다.' : '') +
+      (errs.length ? '<br><span class="fail">건너뛴 행 ' + errs.length + '개</span><br><span class="muted">' + errs.slice(0, 8).map(esc).join('<br>') + (errs.length > 8 ? '<br>…' : '') + '</span>' : '');
+    if (added) toast(added + '문제를 가져왔습니다.');
+  }
+  function importText(text, origin) {
+    const t = String(text || '').replace(/^﻿/, '').trim();
+    if (!t) { toast('가져올 내용이 없습니다.'); return; }
+    if (t.charAt(0) === '[' || t.charAt(0) === '{') {
+      let data;
+      try { data = JSON.parse(t); } catch (e) { importReport = '<span class="fail">JSON 형식이 올바르지 않습니다.</span>'; R.settings(); return; }
+      if (data && data.stats && data.pref) { importReport = '<span class="fail">이 파일은 학습 기록 백업입니다. 아래 "백업 불러오기"를 쓰세요.</span>'; R.settings(); return; }
+      const arr = Array.isArray(data) ? data : (data && Array.isArray(data.questions) ? data.questions : null);
+      if (!arr) { importReport = '<span class="fail">문제 배열을 찾지 못했습니다.</span>'; R.settings(); return; }
+      importItems(arr.map(function (x, i) { const r = objToQuestion(x); r.line = i + 1; return r; }), origin);
+    } else {
+      const rows = parseDelimited(t);
+      importItems(rows.map(function (r, i) {
+        if (i === 0 && ['시험', 'exam', '종목'].indexOf(normKey(r[0])) >= 0) return { skip: true };
+        const res = rowToQuestion(r); res.line = i + 1; return res;
+      }), origin);
+    }
+    R.settings();
+    const box = document.getElementById('import-report'); if (box) box.scrollIntoView({ block: 'center' });
+  }
+  function decodeFile(buf) {
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+    catch (e) {
+      try { return new TextDecoder('euc-kr').decode(buf); } catch (e2) { return new TextDecoder('utf-8').decode(buf); }
+    }
+  }
+  function templateCsv() {
+    const q = function (s) { s = String(s); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+    const rows = [
+      IMPORT_COLS,
+      ['전기기사', '전기기기', '예시', '60 Hz, 4극 3상 유도전동기의 동기속도는?', '1,800 rpm', '1,200 rpm', '3,600 rpm', '900 rpm', '1', 'N_{s} = 120f/p = 120×60/4 = 1,800 rpm'],
+      ['에너지관리기사', '연소설비', '예시', '탄소 1 kg을 완전연소시키는 데 필요한 이론 산소량은?', '약 2.67 kg', '약 1.33 kg', '8 kg', '약 3.67 kg', '1', 'C + O_{2} → CO_{2}: 32/12 ≈ 2.67 kg']
+    ];
+    return '﻿' + rows.map(function (r) { return r.map(q).join(','); }).join('\r\n') + '\r\n';
+  }
+
+  /* ───────── 설정 · 내 문제 ───────── */
+  let resetArmed = false;
+  let exportText = '';
+  R.settings = function () {
+    tabs.forEach(function (b) { b.classList.remove('on'); });
+    const f = store.pref.formExam || 'elec';
+    const mine = store.custom.filter(function (q) { return !q.imp; });
+    const imported = store.custom.filter(function (q) { return q.imp; });
+
+    let h = '<section class="card" id="import"><h1>문제 묶음 가져오기</h1>' +
+      '<p class="small">기출·교재 문제를 엑셀로 정리해 두었다면 한 번에 가져올 수 있습니다. 가져온 문제는 <b>이 브라우저에만</b> 저장되고, 출처(예: 2021년 1회)별로 묶여 문제풀이·목록 보기·회차 모의고사에 나옵니다.</p>' +
+      '<p class="small warn">기출문제와 교재 문제·해설은 저작권이 있습니다. 개인 학습용으로 이 브라우저에만 두고, 공개 저장소의 data.js에는 올리지 마세요.</p>' +
+      '<div class="cols-hint">' + IMPORT_COLS.map(function (c, i) { return '<span>' + (i + 1) + '. ' + c + '</span>'; }).join('') + '</div>' +
+      '<p class="muted">정답은 1~4(①~④도 됨), 해설은 비워도 됩니다. 과목은 새 과목명이나 예전 과목명(열역학, 연소공학, 계측방법 등) 모두 됩니다.</p>' +
+      '<button class="btn block" data-act="template">양식 받기 (CSV, 엑셀에서 열림)</button>' +
+      '<label class="f">엑셀에서 행을 복사해 붙여 넣기</label><textarea id="import-text" placeholder="시험[탭]과목[탭]출처[탭]문제[탭]보기1 … 순서로 붙여 넣으세요."></textarea>' +
+      '<div class="grid2"><button class="btn primary" data-act="import-paste">가져오기</button><label class="btn" for="import-file">파일에서 가져오기</label></div>' +
+      '<input type="file" id="import-file" accept=".csv,.tsv,.txt,.json,text/csv,application/json" data-change="import-file" hidden>' +
+      (importReport ? '<div id="import-report" class="report">' + importReport + '</div>' : '');
+    if (imported.length) {
+      const groups = {};
+      imported.forEach(function (q) { const k = q.exam + '|' + q.src; groups[k] = groups[k] || { ex: q.exam, src: q.src, n: 0 }; groups[k].n++; });
+      h += '<h3>가져온 묶음</h3>' + Object.keys(groups).sort(function (a, b) { return a.localeCompare(b, 'ko', { numeric: true }); }).map(function (k) {
+        const g = groups[k];
+        return '<div class="my-q between"><span>' + esc(g.src) + ' <span class="muted">· ' + esc(examName(g.ex)) + ' · ' + g.n + '문제</span></span>' +
+          '<button class="btn ghost danger" data-act="del-src" data-ex="' + g.ex + '" data-src="' + esc(g.src) + '">' + (resetArmed === 'src:' + k ? '한 번 더 누르면 삭제' : '삭제') + '</button></div>';
+      }).join('');
+    }
+    h += '</section>';
+
+    h += '<section class="card"><h1>내 문제 추가</h1><p class="muted">틀린 문제를 한 문제씩 직접 입력합니다. 이 브라우저에만 저장됩니다.</p>';
+    h += '<label class="f">시험</label><select id="f-exam" data-change="form-exam">' + EXAM_IDS.map(function (ex) { return '<option value="' + ex + '"' + (ex === f ? ' selected' : '') + '>' + esc(examName(ex)) + '</option>'; }).join('') + '</select>';
+    h += '<label class="f">과목</label><select id="f-sub">' + subjects(f).map(function (s) { return '<option value="' + s.id + '">' + esc(s.name) + '</option>'; }).join('') + '</select>';
+    h += '<label class="f">출처 (선택)</label><input type="text" id="f-src" placeholder="예: 교재 p.123, 2021년 1회">';
+    h += '<label class="f">문제</label><textarea id="f-q" placeholder="아래첨자는 _{1}, 위첨자는 ^{2} 처럼 씁니다."></textarea>';
+    h += '<label class="f">보기 (정답에 표시)</label>' + [0, 1, 2, 3].map(function (i) {
+      return '<div class="opt-input"><input type="radio" name="f-a" value="' + i + '"' + (i === 0 ? ' checked' : '') + ' aria-label="보기 ' + (i + 1) + ' 정답"><input type="text" id="f-o' + i + '" placeholder="보기 ' + (i + 1) + '"></div>';
+    }).join('');
+    h += '<label class="f">해설 (선택)</label><textarea id="f-e" placeholder="왜 이 답인지 한두 줄로 적어 두면 복습할 때 좋습니다."></textarea>';
+    h += '<button class="btn primary block" data-act="add-q">저장</button></section>';
+
+    h += '<section class="card"><h2>직접 입력한 문제 (' + mine.length + ')</h2>';
+    if (mine.length) {
+      h += mine.slice().reverse().map(function (q) {
+        return '<div class="my-q"><div class="between"><span class="muted">' + esc(examName(q.exam) + ' · ' + subjName(q.exam, q.subject)) + (q.src ? ' · ' + esc(q.src) : '') + '</span><button class="btn ghost" data-act="del-q" data-id="' + esc(q.id) + '">삭제</button></div><div>' + fmt(q.q) + '</div></div>';
+      }).join('');
+      h += '<button class="btn block" data-act="export-custom">data.js에 붙여 넣을 형식으로 보기</button>';
+      if (exportText) h += '<label class="f">직접 만든 문제만 data.js의 questions 배열 끝에 붙여 넣으세요(기출·교재 문제는 올리지 마세요).</label><textarea id="export-box" readonly style="min-height:160px;font-family:monospace;font-size:12px">' + esc(exportText) + '</textarea><button class="btn block" data-act="copy-export">복사</button>';
+    } else {
+      h += '<p class="empty">아직 직접 입력한 문제가 없습니다.</p>';
+    }
+    h += '</section>';
+
+    h += '<section class="card"><h2>기록 백업 · 복원</h2><p class="muted">풀이 기록, ★, 메모, 가져온 문제까지 파일 하나로 옮깁니다. 회사 PC와 휴대폰을 오갈 때 쓰세요.</p>' +
+      '<div class="grid2"><button class="btn" data-act="backup">백업 파일 받기</button><label class="btn" for="restore-file">백업 불러오기</label></div>' +
+      '<input type="file" id="restore-file" accept="application/json,.json" data-change="restore" hidden></section>';
+
+    h += '<section class="card"><h2>초기화</h2><p class="muted">풀이 기록·오답노트·모의고사 기록·외운 카드 표시를 지웁니다. 문제, ★, 메모, 계획 체크는 남습니다.</p>' +
+      '<button class="btn danger block" data-act="reset">' + (resetArmed === 'reset' ? '정말 지울까요? 한 번 더 누르세요' : '풀이 기록 초기화') + '</button></section>';
+
+    h += '<section class="card"><h2>이 사이트에 대해</h2>' +
+      '<p class="small">기본 문제와 해설은 출제기준 항목을 바탕으로 새로 만든 연습문제이며 기출문제를 옮긴 것이 아닙니다.</p>' +
+      '<p class="small">전기설비기술기준(KEC)과 에너지 관계 법규는 개정이 잦습니다. 시험 전에 최신 원문으로 수치를 확인하세요.</p>' +
+      '<p class="muted">기본 문제 ' + D.questions.length + '개 · 직접 입력 ' + mine.length + '개 · 가져온 문제 ' + imported.length + '개 · 암기 카드 ' + D.cards.length + '장</p></section>';
+    view.innerHTML = h;
+  };
+  function addCustom() {
+    const ex = document.getElementById('f-exam').value;
+    const sub = document.getElementById('f-sub').value;
+    const src = document.getElementById('f-src').value.trim();
+    const q = document.getElementById('f-q').value.trim();
+    const o = [0, 1, 2, 3].map(function (i) { return document.getElementById('f-o' + i).value.trim(); });
+    const aEl = document.querySelector('input[name="f-a"]:checked');
+    const a = aEl ? +aEl.value : 0;
+    const e = document.getElementById('f-e').value.trim();
+    if (!q) { toast('문제를 입력하세요.'); return; }
+    if (o.some(function (x) { return !x; })) { toast('보기 4개를 모두 입력하세요.'); return; }
+    const item = { id: 'my-' + Date.now(), exam: ex, subject: sub, q: q, o: o, a: a, e: e, custom: true };
+    if (src) item.src = src;
+    store.custom.push(item);
+    store.pref.formExam = ex;
+    save();
+    exportText = '';
+    toast('저장했습니다.');
+    const y = window.scrollY; R.settings(); window.scrollTo(0, y);
+  }
+  function backup() { download('kisa-study-backup-' + today() + '.json', JSON.stringify(store, null, 2), 'application/json'); }
+  function restore(file) {
+    if (!file) return;
+    const fr = new FileReader();
+    fr.onload = function () {
+      try {
+        const data = JSON.parse(decodeFile(fr.result));
+        if (!data || typeof data !== 'object' || !data.stats) throw new Error('형식이 다릅니다');
+        store = normalize(data);
+        save();
+        cardState = null;
+        toast('백업을 불러왔습니다.');
+        R.settings();
+      } catch (e) { toast('불러오지 못했습니다: 백업 파일이 맞는지 확인하세요.'); }
+    };
+    fr.readAsArrayBuffer(file);
+  }
+
+  /* ───────── 이벤트 ───────── */
+  function itemFor(el) {
+    if (!session) return null;
+    const i = el && el.getAttribute && el.getAttribute('data-i');
+    if (i !== null && i !== undefined && i !== '') return session.items[+i];
+    return session.items[session.i];
+  }
+  function armOnce(key, fn) {
+    if (resetArmed !== key) { resetArmed = key; R.settings(); setTimeout(function () { if (resetArmed === key) { resetArmed = false; } }, 5000); return; }
+    resetArmed = false; fn();
+  }
+  const ACT = {
+    'pref-exam': function (el) { store.pref.exam = el.getAttribute('data-ex'); store.pref.sub = 'all'; store.pref.cardSub = 'all'; store.pref.src = 'all'; save(); rerender(); },
+    'pref-src': function (el) { store.pref.src = el.getAttribute('data-src'); save(); rerender(); },
+    'pref-sub': function (el) { store.pref.sub = el.getAttribute('data-sub'); save(); rerender(); },
+    'pref-mode': function (el) { store.pref.mode = el.getAttribute('data-mode'); save(); rerender(); },
+    'start-quiz': function () {
+      const p = store.pref;
+      const modeName = MODES.filter(function (m) { return m.id === p.mode; })[0].name;
+      startQuiz(buildList(p.exam, p.sub, p.src, p.mode), modeName);
+    },
+    'start-list': startList,
+    'quick': function (el) {
+      const ex = el.getAttribute('data-ex');
+      const qs = pool(ex, 'all');
+      const pri = shuffle(qs.filter(function (q) { return needsReview(q.id); }))
+        .concat(shuffle(qs.filter(function (q) { return unseen(q.id) && !needsReview(q.id); })))
+        .concat(shuffle(qs.filter(function (q) { return !needsReview(q.id) && !unseen(q.id); })));
+      startQuiz(pri.slice(0, 5), '틈새 5분');
+    },
+    'wrong-all': function () { startQuiz(shuffle(allQ().filter(function (q) { return needsReview(q.id); })), '오답노트'); },
+    'pick': function (el) {
+      const it = session.items[session.i];
+      const k = +el.getAttribute('data-k');
+      if (session.tab === 'quiz') {
+        if (it.pick !== null || it.peek) return;
+        it.pick = it.order[k];
+        record(it.q, it.pick === it.q.a);
+        quizItem();
+      } else {
+        it.pick = it.order[k];
+        mockItem();
+      }
+    },
+    'lpick': function (el) {
+      const it = itemFor(el);
+      if (!it || it.pick !== null || it.show) return;
+      it.pick = it.order[+el.getAttribute('data-k')];
+      record(it.q, it.pick === it.q.a);
+      it.show = true;
+      rerenderKeep();
+    },
+    'peek': function () { const it = itemFor(); if (it) { it.peek = true; quizItem(); } },
+    'unpeek': function () { const it = itemFor(); if (it) { it.peek = false; quizItem(); } },
+    'toggle-exp': function () { const it = itemFor(); if (it) { it.hideExp = !it.hideExp; quizItem(); } },
+    'list-toggle': function (el) { const it = itemFor(el); if (it) { it.show = !it.show; rerenderKeep(); } },
+    'list-all': function (el) {
+      const show = el.getAttribute('data-show') === '1';
+      session.items.forEach(function (it) { it.show = show; });
+      store.pref.listShow = show; save();
+      rerenderKeep();
+    },
+    'list-page': function (el) { session.page += +el.getAttribute('data-d'); listView(); window.scrollTo(0, 0); },
+    'mark': function (el) {
+      const id = el.getAttribute('data-id');
+      if (store.marks[id]) delete store.marks[id]; else store.marks[id] = true;
+      save();
+      const on = !!store.marks[id];
+      el.classList.toggle('on', on); el.textContent = on ? '★' : '☆'; el.setAttribute('aria-pressed', String(on));
+      toast(on ? '다시 볼 문제로 표시했습니다.' : '표시를 뺐습니다.');
+    },
+    'memo-toggle': function (el) {
+      const it = itemFor(el); if (!it) return;
+      if (it.memoOpen) { // 닫을 때 바로 저장
+        const open = view.querySelector('textarea.memo-edit[data-id="' + CSS.escape(it.q.id) + '"]');
+        if (open) { clearTimeout(memoTimer); if (open.value.trim()) store.notes[it.q.id] = open.value; else delete store.notes[it.q.id]; save(); }
+      }
+      it.memoOpen = !it.memoOpen;
+      if (session.layout === 'list') rerenderKeep(); else quizItem();
+      if (it.memoOpen) { const ta = view.querySelector('textarea.memo-edit[data-id="' + CSS.escape(it.q.id) + '"]'); if (ta) ta.focus(); }
+    },
+    'next': function () {
+      if (session.i + 1 < session.items.length) { session.i += 1; quizItem(); window.scrollTo(0, 0); }
+      else { session.done = true; quizResult(); window.scrollTo(0, 0); }
+    },
+    'skip': function () { ACT.next(); },
+    'quit': function () { endSession(); rerender(); window.scrollTo(0, 0); },
+    'retry-wrong': function () {
+      const wrong = session.items.filter(function (it) { return it.pick !== null && it.pick !== it.q.a || (session.tab === 'mock' && it.pick === null); }).map(function (it) { return it.q; });
+      const back = session.tab;
+      endSession();
+      if (!wrong.length) { rerender(); return; }
+      session = { tab: 'quiz', layout: 'one', title: '틀린 문제 다시', items: shuffle(wrong).map(function (q) { return makeItem(q, false); }), i: 0, done: false };
+      if (back === 'quiz') R.quiz(); else location.hash = 'quiz';
+    },
+    'start-mock': startMock,
+    'mprev': function () { if (session.i > 0) { session.i -= 1; mockItem(); } },
+    'mnext': function () { if (session.i + 1 < session.items.length) { session.i += 1; mockItem(); window.scrollTo(0, 0); } },
+    'mjump': function (el) { session.i = +el.getAttribute('data-k'); mockItem(); window.scrollTo(0, 0); },
+    'msubmit': function () { submitMock(); window.scrollTo(0, 0); },
+    'flip': function () { if (cardState) { cardState.flipped = !cardState.flipped; R.cards(); } },
+    'card-sub': function (el) { store.pref.cardSub = el.getAttribute('data-sub'); save(); R.cards(); },
+    'card-unknown': function () { store.pref.cardUnknown = !store.pref.cardUnknown; save(); R.cards(); },
+    'card-view': function (el) { store.pref.cardView = el.getAttribute('data-v'); save(); R.cards(); },
+    'mock-per': function (el) { store.pref.mockPer = +el.getAttribute('data-n'); save(); R.mock(); },
+    'note-all': function (el) {
+      store.pref.noteShow = el.getAttribute('data-show') === '1'; save();
+      if (cardState) cardState.noteFlip = {};
+      cardsKeep();
+    },
+    'note-flip': function (el) {
+      if (!cardState) return;
+      const id = el.getAttribute('data-id');
+      const f = cardState.noteFlip || (cardState.noteFlip = {});
+      f[id] = !f[id];
+      cardsKeep();
+    },
+    'note-known': function (el) {
+      const id = el.getAttribute('data-id');
+      if (store.cards[id] === 'known') delete store.cards[id]; else store.cards[id] = 'known';
+      save(); cardsKeep();
+    },
+    'card-known': function () {
+      const cs = cardState; if (!cs || !cs.list.length) return;
+      const c = cs.list[cs.i];
+      store.cards[c.id] = 'known'; save();
+      if (store.pref.cardUnknown) { cs.list.splice(cs.i, 1); cs.flipped = false; R.cards(); } else cardMove(1);
+    },
+    'card-again': function () {
+      const cs = cardState; if (!cs || !cs.list.length) return;
+      delete store.cards[cs.list[cs.i].id]; save(); cardMove(1);
+    },
+    'card-prev': function () { cardMove(-1); },
+    'card-next': function () { cardMove(1); },
+    'card-shuffle': function () { if (cardState) { cardState.list = shuffle(cardState.list); cardState.i = 0; cardState.flipped = false; R.cards(); } },
+    'plan-check': function (el) {
+      const k = el.getAttribute('data-key');
+      if (el.checked) store.plan[k] = true; else delete store.plan[k];
+      save();
+      const row = el.closest('.check'); if (row) row.classList.toggle('done', el.checked);
+      if (currentTab() === 'plan') { const y = window.scrollY; R.plan(true); window.scrollTo(0, y); }
+    },
+    'add-q': addCustom,
+    'del-q': function (el) {
+      const id = el.getAttribute('data-id');
+      store.custom = store.custom.filter(function (q) { return q.id !== id; });
+      delete store.stats[id]; delete store.marks[id]; delete store.notes[id];
+      save(); exportText = ''; toast('삭제했습니다.');
+      const y = window.scrollY; R.settings(); window.scrollTo(0, y);
+    },
+    'del-src': function (el) {
+      const ex = el.getAttribute('data-ex'), src = el.getAttribute('data-src');
+      armOnce('src:' + ex + '|' + src, function () {
+        const gone = store.custom.filter(function (q) { return q.imp && q.exam === ex && q.src === src; });
+        gone.forEach(function (q) { delete store.stats[q.id]; delete store.marks[q.id]; delete store.notes[q.id]; });
+        store.custom = store.custom.filter(function (q) { return !(q.imp && q.exam === ex && q.src === src); });
+        save(); toast(gone.length + '문제를 지웠습니다.'); R.settings();
+      });
+    },
+    'template': function () { download('문제_가져오기_양식.csv', templateCsv(), 'text/csv;charset=utf-8'); },
+    'import-paste': function () { importText(document.getElementById('import-text').value, '붙여 넣은 내용'); },
+    'export-custom': function () {
+      exportText = store.custom.filter(function (q) { return !q.imp; }).map(function (q) {
+        return '    ' + JSON.stringify({ id: q.id, exam: q.exam, subject: q.subject, q: q.q, o: q.o, a: q.a, e: q.e || '' }) + ',';
+      }).join('\n');
+      R.settings();
+      const box = document.getElementById('export-box'); if (box) box.scrollIntoView({ block: 'center' });
+    },
+    'copy-export': function () {
+      const box = document.getElementById('export-box'); if (!box) return;
+      const done = function () { toast('복사했습니다.'); };
+      const fallback = function () { box.select(); document.execCommand('copy'); done(); };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(box.value).then(done, fallback);
+      else fallback();
+    },
+    'backup': backup,
+    'reset': function () {
+      armOnce('reset', function () {
+        store.stats = {}; store.days = {}; store.mocks = []; store.cards = {};
+        save(); cardState = null; toast('풀이 기록을 지웠습니다.'); R.settings();
+      });
+    }
+  };
+  view.addEventListener('click', function (ev) {
+    const el = ev.target.closest('[data-act]');
+    if (!el || el.disabled) return;
+    const act = el.getAttribute('data-act');
+    if (act === 'plan-check' || act === 'pref-reveal') return; // change 이벤트에서 처리
+    if (ACT[act]) { ev.preventDefault(); ACT[act](el, ev); }
+  });
+  view.addEventListener('change', function (ev) {
+    const el = ev.target;
+    const act = el.getAttribute('data-act');
+    if (act === 'plan-check') { ACT['plan-check'](el); return; }
+    if (act === 'pref-reveal') { store.pref.reveal = el.checked ? 'always' : 'after'; save(); return; }
+    const ch = el.getAttribute('data-change');
+    if (ch === 'form-exam') {
+      store.pref.formExam = el.value; save();
+      const sub = document.getElementById('f-sub');
+      sub.innerHTML = subjects(el.value).map(function (s) { return '<option value="' + s.id + '">' + esc(s.name) + '</option>'; }).join('');
+    } else if (ch === 'restore') {
+      restore(el.files && el.files[0]);
+      el.value = '';
+    } else if (ch === 'import-file') {
+      const file = el.files && el.files[0];
+      el.value = '';
+      if (!file) return;
+      const fr = new FileReader();
+      fr.onload = function () { importText(decodeFile(fr.result), esc(file.name)); };
+      fr.readAsArrayBuffer(file);
+    }
+  });
+  let memoTimer = null;
+  view.addEventListener('input', function (ev) {
+    const el = ev.target;
+    if (el.getAttribute('data-input') !== 'memo') return;
+    const id = el.getAttribute('data-id');
+    const v = el.value;
+    clearTimeout(memoTimer);
+    memoTimer = setTimeout(function () {
+      if (v.trim()) store.notes[id] = v; else delete store.notes[id];
+      save();
+    }, 300);
+  });
+  view.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Enter' || !ev.target.getAttribute) return;
+    const act = ev.target.getAttribute('data-act');
+    if (act === 'flip') { ev.preventDefault(); ACT.flip(); }
+    else if (act === 'note-flip') { ev.preventDefault(); ACT['note-flip'](ev.target); }
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (!session || session.done || session.layout === 'list') return;
+    const tag = (ev.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (ev.key === 'Enter' && tag === 'button') return; // 버튼에 포커스가 있으면 기본 클릭에 맡긴다
+    const it = session.items[session.i];
+    if (/^[1-4]$/.test(ev.key)) {
+      const k = +ev.key - 1;
+      if (k >= it.order.length) return;
+      if (session.tab === 'quiz' && (it.pick !== null || it.peek)) return;
+      ACT.pick({ getAttribute: function () { return String(k); } });
+    } else if (ev.key === 'Enter' || ev.key === 'ArrowRight') {
+      if (session.tab === 'quiz') { if (it.pick !== null || it.peek) ACT.next(); }
+      else if (ev.key === 'ArrowRight') ACT.mnext();
+    } else if (ev.key === 'ArrowLeft' && session.tab === 'mock') {
+      ACT.mprev();
+    }
+  });
+
+  route();
+})();
