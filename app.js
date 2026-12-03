@@ -29,8 +29,72 @@
   }
   let store = loadStore();
   let warnedStorage = false;
+  /* 가져온 문제(기출 묶음 등)는 분량이 커서 IndexedDB에 따로 둔다. 쓸 수 없으면 예전처럼 localStorage(store.custom)에 둔다. */
+  let imported = [];
+  let idbOk = false;
+  let dbp = null;
+  function idb() {
+    if (!dbp) dbp = new Promise(function (res, rej) {
+      if (!window.indexedDB) { rej(new Error('no idb')); return; }
+      const r = indexedDB.open('kisa-study', 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('kv'); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { rej(r.error); };
+      r.onblocked = function () { rej(new Error('blocked')); };
+    });
+    return dbp;
+  }
+  function idbGet(k) {
+    return idb().then(function (db) {
+      return new Promise(function (res, rej) {
+        const r = db.transaction('kv', 'readonly').objectStore('kv').get(k);
+        r.onsuccess = function () { res(r.result); };
+        r.onerror = function () { rej(r.error); };
+      });
+    });
+  }
+  function idbSet(k, v) {
+    return idb().then(function (db) {
+      return new Promise(function (res, rej) {
+        const tx = db.transaction('kv', 'readwrite');
+        tx.objectStore('kv').put(v, k);
+        tx.oncomplete = function () { res(true); };
+        tx.onerror = function () { rej(tx.error); };
+        tx.onabort = function () { rej(tx.error || new Error('abort')); };
+      });
+    });
+  }
+  function loadImported() {
+    return idbGet('imported').then(function (arr) {
+      idbOk = true;
+      imported = Array.isArray(arr) ? arr : [];
+      const legacy = store.custom.filter(function (q) { return q.imp; });
+      if (!legacy.length) return;
+      // 예전 버전에서 localStorage에 넣어 둔 가져온 문제를 IndexedDB로 옮긴다
+      const have = {};
+      imported.forEach(function (q) { have[q.id] = true; });
+      legacy.forEach(function (q) { if (!have[q.id]) imported.push(q); });
+      return idbSet('imported', imported).then(function () {
+        store.custom = store.custom.filter(function (q) { return !q.imp; });
+        save();
+      });
+    }).catch(function () {
+      idbOk = false;
+      imported = store.custom.filter(function (q) { return q.imp; });
+      store.custom = store.custom.filter(function (q) { return !q.imp; });
+    });
+  }
+  function saveImported() {
+    if (idbOk) return idbSet('imported', imported).then(function () { return true; }, function () { return false; });
+    return Promise.resolve(save());
+  }
+  function storeJson() {
+    // IndexedDB를 못 쓰는 브라우저에서는 가져온 문제도 localStorage에 함께 둔다
+    if (idbOk || !imported.length) return JSON.stringify(store);
+    return JSON.stringify(Object.assign({}, store, { custom: store.custom.concat(imported) }));
+  }
   function save() {
-    try { localStorage.setItem(KEY, JSON.stringify(store)); return true; }
+    try { localStorage.setItem(KEY, storeJson()); return true; }
     catch (e) {
       if (!warnedStorage) { warnedStorage = true; toast('브라우저 저장 공간이 부족하거나 저장이 막혀 있습니다.'); }
       return false;
@@ -87,10 +151,21 @@
     const s = subjects(ex).filter(function (x) { return x.id === id; })[0];
     return s ? s.name : id;
   }
-  function allQ() { return D.questions.concat(store.custom); }
-  // 출처: base(기본 문제) · my(직접 입력) · imp:<묶음 이름>(가져온 문제)
+  function allQ() { return D.questions.concat(store.custom, imported); }
+  // 출처: base(기본 문제) · my(직접 입력) · imp:<묶음 이름>(가져온 문제) · imp(가져온 문제 전체) · yr:<연도>(그 해 기출 전체)
   function srcKey(q) { if (q.imp) return 'imp:' + (q.src || '가져온 문제'); if (q.custom) return 'my'; return 'base'; }
-  function srcLabel(k) { if (k === 'all') return '전체'; if (k === 'base') return '기본 문제'; if (k === 'my') return '내 문제'; return k.slice(4); }
+  function srcLabel(k) {
+    if (k === 'all') return '전체'; if (k === 'base') return '기본 문제'; if (k === 'my') return '내 문제';
+    if (k === 'imp') return '가져온 문제 전체';
+    if (k.indexOf('yr:') === 0) return k.slice(3) + '년 전체';
+    return k.slice(4);
+  }
+  function srcMatch(q, src) {
+    if (!src || src === 'all') return true;
+    if (src === 'imp') return !!q.imp;
+    if (src.indexOf('yr:') === 0) return !!q.imp && String(q.year) === src.slice(3);
+    return srcKey(q) === src;
+  }
   function sourcesOf(ex) {
     const cnt = {};
     allQ().forEach(function (q) { if (q.exam === ex) { const k = srcKey(q); cnt[k] = (cnt[k] || 0) + 1; } });
@@ -103,7 +178,7 @@
   function pool(ex, sub, src) {
     src = src || 'all';
     return allQ().filter(function (q) {
-      return q.exam === ex && (!sub || sub === 'all' || q.subject === sub) && (src === 'all' || srcKey(q) === src);
+      return q.exam === ex && (!sub || sub === 'all' || q.subject === sub) && srcMatch(q, src);
     });
   }
   function st(id) { return store.stats[id]; }
@@ -121,7 +196,32 @@
     save();
   }
   function makeItem(q, peek) {
-    return { q: q, order: shuffle(q.o.map(function (_, i) { return i; })), pick: null, peek: !!peek, hideExp: false, memoOpen: false };
+    const idx = q.o.map(function (_, i) { return i; });
+    // 기출은 해설이 ①②③④ 번호로 설명하므로 보기 순서를 원래대로 둔다
+    return { q: q, order: q.fixed ? idx : shuffle(idx), pick: null, peek: !!peek, hideExp: false, memoOpen: false };
+  }
+  /* 그림: 가져온 파일에 든 data:image(base64)만 허용한다 */
+  const IMG_RE = /^data:image\/(webp|png|jpeg|gif);base64,[A-Za-z0-9+/]+=*$/;
+  function okImg(u) { return typeof u === 'string' && u.length < 600000 && IMG_RE.test(u); }
+  function figs(list, cls) {
+    if (!Array.isArray(list)) return '';
+    return list.filter(okImg).map(function (u) { return '<img class="' + cls + '" src="' + u + '" alt="그림" loading="lazy">'; }).join('');
+  }
+  function optHtml(q, i) {
+    const img = q.oi && okImg(q.oi[i]) ? '<img class="ofig" src="' + q.oi[i] + '" alt="보기 그림" loading="lazy">' : '';
+    return fmt(q.o[i]) + img;
+  }
+  // 보기 번호 표시: 화면에 보이는 순서 기준(섞였으면 섞인 번호)
+  const CIRC = ['①', '②', '③', '④', '⑤'];
+  function ansLabel(it) { const k = it.order.indexOf(it.q.a); return k >= 0 ? CIRC[k] + ' ' : ''; }
+  function pickLabel(it) { const k = it.order.indexOf(it.pick); return k >= 0 ? CIRC[k] + ' ' : ''; }
+  function qHtml(q) { return (q.tag ? '<div class="q-tag">' + esc(q.tag) + '</div>' : '') + '<div class="q">' + fmt(q.q) + '</div>' + (q.qi ? '<div class="figs">' + figs(q.qi, 'qfig') + '</div>' : ''); }
+  function expBody(q) {
+    let h = q.e ? fmt(q.e) : '';
+    if (q.ei) h += figs(q.ei, 'qfig');
+    if (q.old) h += '<div class="pg-note">2021년 KEC 시행 전 기출입니다. 수치·용어가 현행 KEC와 다를 수 있습니다.</div>';
+    if (q.pg) h += '<div class="pg-note">원문: 해설집 ' + esc(q.pg) + '쪽' + (q.chk ? ' · 수식·그림이 복잡한 문제라 원문과 함께 보세요' : '') + '</div>';
+    return h;
   }
 
   /* ───────── 라우팅 ───────── */
@@ -163,15 +263,40 @@
     const list = sourcesOf(ex);
     if (list.length < 2) return '';
     const total = list.reduce(function (a, b) { return a + b.n; }, 0);
-    return '<div class="muted">출처</div><div class="chips">' +
-      '<button class="chip' + (cur === 'all' ? ' on' : '') + '" data-act="pref-src" data-src="all">전체<span class="n">' + total + '</span></button>' +
-      list.map(function (s) {
-        return '<button class="chip' + (cur === s.key ? ' on' : '') + '" data-act="pref-src" data-src="' + esc(s.key) + '">' + esc(srcLabel(s.key)) + '<span class="n">' + s.n + '</span></button>';
-      }).join('') + '</div>';
+    const chip = function (key, label, n) {
+      return '<button class="chip' + (cur === key ? ' on' : '') + '" data-act="pref-src" data-src="' + esc(key) + '">' + esc(label) + '<span class="n">' + n + '</span></button>';
+    };
+    const imps = list.filter(function (s) { return s.key.indexOf('imp:') === 0; });
+    let h = '<div class="muted">출처</div><div class="chips">' + chip('all', '전체', total);
+    list.forEach(function (s) { if (s.key.indexOf('imp:') !== 0) h += chip(s.key, srcLabel(s.key), s.n); });
+    if (imps.length <= 6) {
+      imps.forEach(function (s) { h += chip(s.key, srcLabel(s.key), s.n); });
+      return h + '</div>';
+    }
+    // 가져온 회차가 많으면(기출 묶음) 연도별로 묶은 목록에서 고른다
+    const impN = imps.reduce(function (a, b) { return a + b.n; }, 0);
+    const isImp = cur === 'imp' || cur.indexOf('imp:') === 0 || cur.indexOf('yr:') === 0;
+    h += '<button class="chip' + (isImp ? ' on' : '') + '" data-act="pref-src" data-src="imp">가져온 문제<span class="n">' + impN + '</span></button></div>';
+    const years = {};
+    imported.forEach(function (q) { if (q.exam === ex && q.year) years[q.year] = (years[q.year] || 0) + 1; });
+    const ys = Object.keys(years).sort(function (a, b) { return b - a; });
+    const byYear = {};
+    imps.forEach(function (s) { const y = (srcLabel(s.key).match(/^(\d{4})/) || [])[1] || '기타'; (byYear[y] = byYear[y] || []).push(s); });
+    let sel = '<select class="src-select" data-change="pref-src" aria-label="기출 회차"><option value="imp"' + (cur === 'imp' ? ' selected' : '') + '>가져온 문제 전체 (' + impN + ')</option>';
+    Object.keys(byYear).sort(function (a, b) { return a === '기타' ? 1 : b === '기타' ? -1 : b - a; }).forEach(function (y) {
+      sel += '<optgroup label="' + esc(y === '기타' ? '기타' : y + '년') + '">';
+      if (years[y]) sel += '<option value="yr:' + esc(y) + '"' + (cur === 'yr:' + y ? ' selected' : '') + '>' + esc(y) + '년 전체 (' + years[y] + ')</option>';
+      byYear[y].sort(function (a, b) { return srcLabel(a.key).localeCompare(srcLabel(b.key), 'ko', { numeric: true }); }).forEach(function (s) {
+        sel += '<option value="' + esc(s.key) + '"' + (cur === s.key ? ' selected' : '') + '>' + esc(srcLabel(s.key)) + ' (' + s.n + ')</option>';
+      });
+      sel += '</optgroup>';
+    });
+    return h + (isImp ? sel + '</select>' : '');
   }
   function fixPrefSrc() {
     const p = store.pref;
-    if (p.src !== 'all' && !sourcesOf(p.exam).some(function (s) { return s.key === p.src; })) p.src = 'all';
+    if (p.src === 'all') return;
+    if (!pool(p.exam, 'all', p.src).length) p.src = 'all';
   }
   function currentWeek() {
     const t = today();
@@ -203,7 +328,7 @@
   }
   function metaLine(q, idxText) {
     return '<div class="quiz-head"><div class="row"><span class="pill">' + esc(examName(q.exam) + ' · ' + subjName(q.exam, q.subject)) + '</span>' +
-      (q.src ? '<span class="src-tag">' + esc(q.src) + '</span>' : (q.custom ? '<span class="src-tag">내 문제</span>' : '')) + '</div>' +
+      (q.src ? '<span class="src-tag">' + esc(q.src) + (q.no ? ' ' + q.no + '번' : '') + '</span>' : (q.custom ? '<span class="src-tag">내 문제</span>' : '')) + '</div>' +
       '<div class="row">' + (idxText ? '<span class="muted">' + idxText + '</span>' : '') + starBtn(q) + '</div></div>';
   }
   // 보기 목록. reveal: 정답 표시 여부, actName: 누를 때 동작, extra: 추가 속성
@@ -214,17 +339,17 @@
       let cls = 'opt';
       if (reveal) { if (oi === q.a) cls += ' correct'; else if (answered && oi === it.pick) cls += ' wrong'; }
       else if (oi === it.pick) cls += ' sel';
-      return '<button class="' + cls + '" data-act="' + actName + '" data-k="' + k + '"' + (extra || '') + (reveal ? ' disabled' : '') + '><span class="num">' + (k + 1) + '</span><span>' + fmt(q.o[oi]) + '</span></button>';
+      return '<button class="' + cls + '" data-act="' + actName + '" data-k="' + k + '"' + (extra || '') + (reveal ? ' disabled' : '') + '><span class="num">' + (k + 1) + '</span><span class="otxt">' + optHtml(q, oi) + '</span></button>';
     }).join('') + '</div>';
   }
   function explainHtml(it) {
     const q = it.q;
     const answered = it.pick !== null;
     let head;
-    if (!answered) head = '<strong class="info-h">정답</strong>' + fmt(q.o[q.a]);
-    else head = it.pick === q.a ? '<strong>정답</strong>' : '<strong>오답</strong>' + '<span class="muted">정답: </span>' + fmt(q.o[q.a]);
+    if (!answered) head = '<strong class="info-h">정답</strong>' + ansLabel(it) + optHtml(q, q.a);
+    else head = it.pick === q.a ? '<strong>정답</strong>' : '<strong>오답</strong>' + '<span class="muted">정답: </span>' + ansLabel(it) + optHtml(q, q.a);
     const cls = !answered ? 'info' : (it.pick === q.a ? 'ok' : 'ng');
-    const body = q.e ? fmt(q.e) : '<span class="muted">해설이 없습니다. 교재 해설을 보고 메모에 적어 두세요.</span>';
+    const body = (q.e || q.ei || q.pg || q.old) ? expBody(q) : '<span class="muted">해설이 없습니다. 교재 해설을 보고 메모에 적어 두세요.</span>';
     return '<div class="explain ' + cls + '"><div class="exp-head">' + head + '</div><div class="exp-body">' + body + '</div></div>';
   }
   function memoHtml(it, idxAttr) {
@@ -345,7 +470,7 @@
     let h = '<section class="card">';
     h += metaLine(it.q, (session.i + 1) + ' / ' + session.items.length);
     h += '<div class="progress"><div style="width:' + pct(session.i + (answered ? 1 : 0), session.items.length) + '%"></div></div>';
-    h += '<div class="q">' + fmt(it.q.q) + '</div>';
+    h += qHtml(it.q);
     h += optsHtml(it, reveal, 'pick');
     if (showExp) h += explainHtml(it);
     h += memoHtml(it);
@@ -373,9 +498,9 @@
   }
   function reviewHtml(it) {
     const q = it.q;
-    return '<div class="review"><span class="muted">' + esc(subjName(q.exam, q.subject)) + (q.src ? ' · ' + esc(q.src) : '') + '</span><div class="q">' + fmt(q.q) + '</div>' +
-      '<div class="ans"><span class="pass">정답</span> ' + fmt(q.o[q.a]) + (it.pick !== null && it.pick !== q.a ? '<br><span class="fail">내 답</span> ' + fmt(q.o[it.pick]) : (it.pick === null ? '<br><span class="fail">미응답</span>' : '')) + '</div>' +
-      '<div class="explain ng"><div class="exp-body">' + (q.e ? fmt(q.e) : '<span class="muted">해설 없음</span>') + '</div></div></div>';
+    return '<div class="review"><span class="muted">' + esc(subjName(q.exam, q.subject)) + (q.src ? ' · ' + esc(q.src) : '') + '</span>' + qHtml(q) +
+      '<div class="ans"><span class="pass">정답</span> ' + ansLabel(it) + optHtml(q, q.a) + (it.pick !== null && it.pick !== q.a ? '<br><span class="fail">내 답</span> ' + pickLabel(it) + optHtml(q, it.pick) : (it.pick === null ? '<br><span class="fail">미응답</span>' : '')) + '</div>' +
+      '<div class="explain ng"><div class="exp-body">' + ((q.e || q.ei || q.pg) ? expBody(q) : '<span class="muted">해설 없음</span>') + '</div></div></div>';
   }
 
   /* 목록 보기: 기출 책처럼 문제·정답·해설을 넘겨 보며 가렸다 펼쳤다 한다 */
@@ -394,7 +519,7 @@
       const reveal = it.show || answered;
       h += '<section class="card list-item" id="li-' + i + '">';
       h += metaLine(it.q, (i + 1) + '번');
-      h += '<div class="q">' + fmt(it.q.q) + '</div>';
+      h += qHtml(it.q);
       h += optsHtml(it, reveal, 'lpick', ' data-i="' + i + '"');
       if (it.show) h += explainHtml(it);
       h += memoHtml(it);
@@ -415,7 +540,7 @@
   function mockPer(src) {
     const p = store.pref.mockPer;
     if (p === 10 || p === 20) return p;
-    return src && src.indexOf('imp:') === 0 ? 20 : 10; // 고르지 않았으면: 가져온 회차 20, 그 밖 10
+    return src && (src === 'imp' || src.indexOf('imp:') === 0 || src.indexOf('yr:') === 0) ? 20 : 10; // 고르지 않았으면: 가져온 기출 20, 그 밖 10
   }
   function mockPlan(ex, src) {
     const per = mockPer(src);
@@ -447,7 +572,12 @@
   function startMock() {
     const ex = store.pref.exam, src = store.pref.src;
     const items = [];
-    mockPlan(ex, src).forEach(function (p) { shuffle(pool(ex, p.s.id, src)).slice(0, p.n).forEach(function (q) { items.push(makeItem(q, false)); }); });
+    mockPlan(ex, src).forEach(function (p) {
+      const pick = shuffle(pool(ex, p.s.id, src)).slice(0, p.n);
+      // 한 회차를 통째로 풀면 원래 문항 번호 순서대로 낸다
+      if (src.indexOf('imp:') === 0 && pick.every(function (q) { return q.no; })) pick.sort(function (a, b) { return a.no - b.no; });
+      pick.forEach(function (q) { items.push(makeItem(q, false)); });
+    });
     if (!items.length) return;
     endSession();
     session = { tab: 'mock', ex: ex, src: src, items: items, i: 0, done: false, endsAt: Date.now() + items.length * SEC_PER_Q * 1000 };
@@ -473,7 +603,7 @@
     let h = '<section class="card">';
     h += '<div class="between"><span class="pill">' + esc(subjName(q.exam, q.subject)) + '</span><span id="timer" class="timer' + (r.left <= 300 ? ' low' : '') + '">' + r.text + '</span></div>';
     h += '<p class="muted">' + (session.i + 1) + ' / ' + session.items.length + ' · 답한 문항 ' + answered + '</p>';
-    h += '<div class="q">' + fmt(q.q) + '</div>';
+    h += qHtml(q);
     h += optsHtml(it, false, 'pick');
     h += '<div class="nav-row"><button class="btn" data-act="mprev"' + (session.i === 0 ? ' disabled' : '') + '>이전</button>' +
       (session.i + 1 < session.items.length ? '<button class="btn primary" data-act="mnext">다음</button>' : '<button class="btn primary" data-act="msubmit">제출</button>') + '</div>';
@@ -532,7 +662,7 @@
     if (!cardState || cardState.key !== key) buildCards();
     const all = D.cards.filter(function (c) { return c.exam === p.exam; });
     const known = all.filter(function (c) { return store.cards[c.id] === 'known'; }).length;
-    let h = '<section class="card"><h1>암기 카드</h1>' + examSeg(p.exam, 'pref-exam');
+    let h = '<section class="card' + (p.cardView === 'list' ? ' no-print' : '') + '"><h1>암기 카드</h1>' + examSeg(p.exam, 'pref-exam');
     h += '<div class="chips"><button class="chip' + (p.cardSub === 'all' ? ' on' : '') + '" data-act="card-sub" data-sub="all">전체</button>' +
       subjects(p.exam).map(function (s) { return '<button class="chip' + (p.cardSub === s.id ? ' on' : '') + '" data-act="card-sub" data-sub="' + s.id + '">' + esc(s.name) + '</button>'; }).join('') +
       '<button class="chip' + (p.cardUnknown ? ' on' : '') + '" data-act="card-unknown">모르는 카드만</button></div>';
@@ -563,18 +693,37 @@
     const flip = cs.noteFlip || (cs.noteFlip = {});
     let h = '<div class="grid2"><button class="btn" data-act="note-all" data-show="1">답 모두 보기</button>' +
       '<button class="btn" data-act="note-all" data-show="0">답 모두 가리기</button></div>' +
+      '<button class="btn block" data-act="note-print" style="margin-top:8px">인쇄 · PDF 저장 (필기용)</button>' +
       '<p class="muted" style="margin:10px 0 0">' + cs.list.length + '개 · 항목을 누르면 답이 보였다 가려집니다.</p></section>';
-    h += '<section class="card notes">' + cs.list.map(function (c) {
+    const list = sortNotes(cs.list, p.exam);
+    let lastHead = null;
+    const title = esc((D.exams[p.exam] || {}).name || '') + ' 공식 노트' + (p.cardSub !== 'all' ? ' · ' + esc(subjName(p.exam, p.cardSub)) : '');
+    h += '<section class="card notes"><h2 class="print-only">' + title + '</h2>' + list.map(function (c) {
       const show = showAll !== !!flip[c.id];
       const known = store.cards[c.id] === 'known';
-      return '<div class="note-row' + (known ? ' known' : '') + '" data-act="note-flip" data-id="' + esc(c.id) + '" role="button" tabindex="0" aria-expanded="' + show + '">' +
+      const head = (p.cardSub === 'all' ? subjName(c.exam, c.subject) : '') + (c.ch ? (p.cardSub === 'all' ? ' · ' : '') + c.ch : '');
+      let out = '';
+      if (head && head !== lastHead) { out += '<div class="note-ch">' + esc(head) + '</div>'; lastHead = head; }
+      return out + '<div class="note-row' + (known ? ' known' : '') + '" data-act="note-flip" data-id="' + esc(c.id) + '" role="button" tabindex="0" aria-expanded="' + show + '">' +
         '<div class="note-head"><span class="note-front">' + fmt(c.front) + '</span>' +
         '<button type="button" class="note-mark' + (known ? ' on' : '') + '" data-act="note-known" data-id="' + esc(c.id) + '" aria-pressed="' + known + '">' + (known ? '✓ 외움' : '외웠어요') + '</button></div>' +
-        (p.cardSub === 'all' ? '<div class="note-sub">' + esc(subjName(c.exam, c.subject)) + '</div>' : '') +
         (show ? '<div class="note-back">' + fmt(c.back) + '</div>' : '<div class="note-hint">눌러서 답 보기</div>') +
         '</div>';
     }).join('') + '</section>';
     return h;
+  }
+  /* 과목 순서 → 단원 순서(D.chapters) → 원래 순서로 정렬. 단원이 없는 카드는 과목 끝에 둔다. */
+  function sortNotes(cards, ex) {
+    const subs = subjects(ex).map(function (s) { return s.id; });
+    const chs = (D.chapters && D.chapters[ex]) || {};
+    return cards.map(function (c, i) { return { c: c, i: i }; }).sort(function (x, y) {
+      const sa = subs.indexOf(x.c.subject), sb = subs.indexOf(y.c.subject);
+      if (sa !== sb) return sa - sb;
+      const order = chs[x.c.subject] || [];
+      let ca = order.indexOf(x.c.ch), cb = order.indexOf(y.c.ch);
+      if (ca < 0) ca = 999; if (cb < 0) cb = 999;
+      return ca !== cb ? ca - cb : x.i - y.i;
+    }).map(function (o) { return o.c; });
   }
   function cardsKeep() { const y = window.scrollY; R.cards(); window.scrollTo(0, y); }
   function cardMove(d) {
@@ -665,63 +814,120 @@
     if (!ex) return { err: '시험 이름을 알 수 없음' };
     const sub = mapSubject(ex, x.subject || x['과목']);
     if (!sub) return { err: '과목 이름을 알 수 없음' };
-    const o = Array.isArray(x.o) ? x.o.map(function (s) { return String(s).trim(); }) : [];
+    const o = Array.isArray(x.o) ? x.o.map(function (s) { return String(s == null ? '' : s).trim(); }) : [];
+    const oi = Array.isArray(x.oi) && x.oi.length === 4 ? x.oi.map(function (u) { return okImg(u) ? u : null; }) : null;
+    const qi = Array.isArray(x.qi) ? x.qi.filter(okImg) : [];
+    const ei = Array.isArray(x.ei) ? x.ei.filter(okImg) : [];
     let a = typeof x.a === 'number' ? x.a : (x.answer !== undefined ? mapAnswer(x.answer) : null);
-    if (o.length !== 4 || o.some(function (s) { return !s; })) return { err: '보기는 4개여야 함' };
+    if (o.length !== 4 || o.some(function (s, i) { return !s && !(oi && oi[i]); })) return { err: '보기는 4개여야 함' };
     if (a === null || a < 0 || a > 3) return { err: '정답 형식이 다름' };
-    if (!x.q) return { err: '문제 칸이 비어 있음' };
-    return { q: { exam: ex, subject: sub, src: String(x.src || x['출처'] || '가져온 문제').trim(), q: String(x.q).trim(), o: o, a: a, e: String(x.e || '').trim() } };
+    if (!x.q && !qi.length) return { err: '문제 칸이 비어 있음' };
+    const q = { exam: ex, subject: sub, src: String(x.src || x['출처'] || '가져온 문제').trim(), q: String(x.q || '').trim(), o: o, a: a, e: String(x.e || '').trim() };
+    if (typeof x.id === 'string' && /^[A-Za-z0-9_-]{3,40}$/.test(x.id)) q.id = 'imp-' + x.id;
+    if (qi.length) q.qi = qi;
+    if (oi && oi.some(Boolean)) q.oi = oi;
+    if (ei.length) q.ei = ei;
+    if (x.fixed) q.fixed = true;
+    if (x.year && /^\d{4}$/.test(String(x.year))) q.year = +x.year;
+    if (x.no && +x.no > 0 && +x.no < 1000) q.no = +x.no;
+    if (x.pg && +x.pg > 0) q.pg = +x.pg;
+    if (x.chk) q.chk = true;
+    if (x.old) q.old = true;
+    if (typeof x.tag === 'string' && x.tag.trim()) q.tag = x.tag.trim().slice(0, 80);
+    return { q: q };
   }
+  function dupKey(q) { return q.exam + '|' + q.src + '|' + normKey(q.q) + '|' + q.o.map(normKey).join('|'); }
   function importItems(results, origin) {
     const exists = {};
-    store.custom.forEach(function (q) { exists[q.exam + '|' + normKey(q.q) + '|' + normKey(q.o[0])] = true; });
-    const stamp = Date.now().toString(36);
-    let added = 0, dup = 0;
+    const ids = {};
+    imported.forEach(function (q) { exists[dupKey(q)] = true; ids[q.id] = true; });
+    const stamp = Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36);
+    const added = [];
+    let dup = 0;
     const errs = [];
     const bySrc = {};
     results.forEach(function (res, i) {
       if (res.skip) return;
       if (res.err) { errs.push((res.line || i + 1) + '행: ' + res.err); return; }
       const q = res.q;
-      const k = q.exam + '|' + normKey(q.q) + '|' + normKey(q.o[0]);
-      if (exists[k]) { dup++; return; }
+      const k = dupKey(q);
+      if (exists[k] || (q.id && ids[q.id])) { dup++; return; }
       exists[k] = true;
-      q.id = 'imp-' + stamp + '-' + (added + 1);
+      if (!q.id) q.id = 'imp-' + stamp + '-' + (added.length + 1);
+      ids[q.id] = true;
       q.imp = true;
-      store.custom.push(q);
+      added.push(q);
       bySrc[q.src] = (bySrc[q.src] || 0) + 1;
-      added++;
     });
-    if (added && !save()) {
-      store.custom = store.custom.filter(function (q) { return q.id.indexOf('imp-' + stamp + '-') !== 0; });
-      importReport = '<strong class="fail">저장 공간이 부족해 가져오지 못했습니다.</strong> 묶음을 나눠서 가져오거나 쓰지 않는 묶음을 지우세요.';
-      return;
-    }
-    importReport = '<strong>' + origin + '</strong>에서 ' + added + '문제를 가져왔습니다' +
-      (Object.keys(bySrc).length ? ' (' + Object.keys(bySrc).map(function (s) { return esc(s) + ' ' + bySrc[s]; }).join(', ') + ')' : '') + '.' +
-      (dup ? '<br>이미 있는 문제 ' + dup + '개는 건너뛰었습니다.' : '') +
-      (errs.length ? '<br><span class="fail">건너뛴 행 ' + errs.length + '개</span><br><span class="muted">' + errs.slice(0, 8).map(esc).join('<br>') + (errs.length > 8 ? '<br>…' : '') + '</span>' : '');
-    if (added) toast(added + '문제를 가져왔습니다.');
+    const report = { origin: origin, added: added.length, dup: dup, errs: errs, bySrc: bySrc };
+    if (!added.length) return Promise.resolve(report);
+    const before = imported;
+    imported = imported.concat(added);
+    return saveImported().then(function (ok) {
+      if (!ok) { imported = before; report.fail = true; report.added = 0; }
+      return report;
+    });
   }
-  function importText(text, origin) {
-    const t = String(text || '').replace(/^﻿/, '').trim();
-    if (!t) { toast('가져올 내용이 없습니다.'); return; }
+  function reportHtml(reps) {
+    return reps.map(function (r) {
+      if (r.msg) return r.msg;
+      if (r.fail) return '<strong class="fail">' + r.origin + ': 저장 공간이 부족해 가져오지 못했습니다.</strong> 쓰지 않는 묶음을 지우거나 나눠서 가져오세요.';
+      const srcs = Object.keys(r.bySrc);
+      return '<strong>' + r.origin + '</strong>에서 ' + r.added + '문제를 가져왔습니다' +
+        (srcs.length ? ' (' + (srcs.length > 6 ? srcs.length + '개 묶음' : srcs.map(function (s) { return esc(s) + ' ' + r.bySrc[s]; }).join(', ')) + ')' : '') + '.' +
+        (r.dup ? '<br>이미 있는 문제 ' + r.dup + '개는 건너뛰었습니다.' : '') +
+        (r.errs.length ? '<br><span class="fail">건너뛴 행 ' + r.errs.length + '개</span><br><span class="muted">' + r.errs.slice(0, 8).map(esc).join('<br>') + (r.errs.length > 8 ? '<br>…' : '') + '</span>' : '');
+    }).join('<hr>');
+  }
+  // 글 하나를 읽어 가져온다. 결과 보고(객체)를 돌려준다.
+  function importOne(text, origin) {
+    const t = String(text || '').replace(/^\uFEFF/, '').trim();
+    if (!t) return Promise.resolve({ msg: '<span class="fail">' + origin + ': 가져올 내용이 없습니다.</span>' });
     if (t.charAt(0) === '[' || t.charAt(0) === '{') {
       let data;
-      try { data = JSON.parse(t); } catch (e) { importReport = '<span class="fail">JSON 형식이 올바르지 않습니다.</span>'; R.settings(); return; }
-      if (data && data.stats && data.pref) { importReport = '<span class="fail">이 파일은 학습 기록 백업입니다. 아래 "백업 불러오기"를 쓰세요.</span>'; R.settings(); return; }
+      try { data = JSON.parse(t); } catch (e) { return Promise.resolve({ msg: '<span class="fail">' + origin + ': JSON 형식이 올바르지 않습니다.</span>' }); }
+      if (data && data.stats && data.pref) return Promise.resolve({ msg: '<span class="fail">' + origin + '은(는) 학습 기록 백업입니다. 아래 "백업 불러오기"를 쓰세요.</span>' });
       const arr = Array.isArray(data) ? data : (data && Array.isArray(data.questions) ? data.questions : null);
-      if (!arr) { importReport = '<span class="fail">문제 배열을 찾지 못했습니다.</span>'; R.settings(); return; }
-      importItems(arr.map(function (x, i) { const r = objToQuestion(x); r.line = i + 1; return r; }), origin);
-    } else {
-      const rows = parseDelimited(t);
-      importItems(rows.map(function (r, i) {
-        if (i === 0 && ['시험', 'exam', '종목'].indexOf(normKey(r[0])) >= 0) return { skip: true };
-        const res = rowToQuestion(r); res.line = i + 1; return res;
-      }), origin);
+      if (!arr) return Promise.resolve({ msg: '<span class="fail">' + origin + ': 문제 배열을 찾지 못했습니다.</span>' });
+      return importItems(arr.map(function (x, i) { const r = objToQuestion(x); r.line = i + 1; return r; }), origin);
     }
-    R.settings();
+    const rows = parseDelimited(t);
+    return importItems(rows.map(function (r, i) {
+      if (i === 0 && ['시험', 'exam', '종목'].indexOf(normKey(r[0])) >= 0) return { skip: true };
+      const res = rowToQuestion(r); res.line = i + 1; return res;
+    }), origin);
+  }
+  function showImportReport(reps) {
+    importReport = reportHtml(reps);
+    const n = reps.reduce(function (a, r) { return a + (r.added || 0); }, 0);
+    if (n) toast(n + '문제를 가져왔습니다.');
+    if (currentTab() === 'settings') R.settings();
     const box = document.getElementById('import-report'); if (box) box.scrollIntoView({ block: 'center' });
+  }
+  function importText(text, origin) {
+    if (!String(text || '').trim()) { toast('가져올 내용이 없습니다.'); return Promise.resolve(); }
+    return importOne(text, origin).then(function (r) { showImportReport([r]); });
+  }
+  function readFile(file) {
+    return new Promise(function (res, rej) {
+      const fr = new FileReader();
+      fr.onload = function () { res(decodeFile(fr.result)); };
+      fr.onerror = function () { rej(fr.error); };
+      fr.readAsArrayBuffer(file);
+    });
+  }
+  let importing = false;
+  function importFiles(files) {
+    if (!files.length || importing) return;
+    importing = true;
+    toast('가져오는 중…');
+    const reps = [];
+    let chain = Promise.resolve();
+    files.forEach(function (f) {
+      chain = chain.then(function () { return readFile(f); }).then(function (t) { return importOne(t, esc(f.name)); })
+        .then(function (r) { reps.push(r); }, function () { reps.push({ msg: '<span class="fail">' + esc(f.name) + ': 읽지 못했습니다.</span>' }); });
+    });
+    return chain.then(function () { importing = false; showImportReport(reps); });
   }
   function decodeFile(buf) {
     try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); }
@@ -746,7 +952,6 @@
     tabs.forEach(function (b) { b.classList.remove('on'); });
     const f = store.pref.formExam || 'elec';
     const mine = store.custom.filter(function (q) { return !q.imp; });
-    const imported = store.custom.filter(function (q) { return q.imp; });
 
     let h = '<section class="card" id="import"><h1>문제 묶음 가져오기</h1>' +
       '<p class="small">기출·교재 문제를 엑셀로 정리해 두었다면 한 번에 가져올 수 있습니다. 가져온 문제는 <b>이 브라우저에만</b> 저장되고, 출처(예: 2021년 1회)별로 묶여 문제풀이·목록 보기·회차 모의고사에 나옵니다.</p>' +
@@ -756,9 +961,11 @@
       '<button class="btn block" data-act="template">양식 받기 (CSV, 엑셀에서 열림)</button>' +
       '<label class="f">엑셀에서 행을 복사해 붙여 넣기</label><textarea id="import-text" placeholder="시험[탭]과목[탭]출처[탭]문제[탭]보기1 … 순서로 붙여 넣으세요."></textarea>' +
       '<div class="grid2"><button class="btn primary" data-act="import-paste">가져오기</button><label class="btn" for="import-file">파일에서 가져오기</label></div>' +
-      '<input type="file" id="import-file" accept=".csv,.tsv,.txt,.json,text/csv,application/json" data-change="import-file" hidden>' +
+      '<p class="muted">파일은 여러 개를 한꺼번에 골라도 됩니다(기출 묶음 JSON 등). 그림이 든 문제도 가져옵니다.</p>' +
+      '<input type="file" id="import-file" accept=".csv,.tsv,.txt,.json,text/csv,application/json" data-change="import-file" multiple hidden>' +
       (importReport ? '<div id="import-report" class="report">' + importReport + '</div>' : '');
     if (imported.length) {
+      h += '<p class="muted">저장 위치: ' + (idbOk ? '브라우저 IndexedDB' : 'localStorage(용량이 작음)') + ' · 가져온 문제 ' + imported.length + '개</p>';
       const groups = {};
       imported.forEach(function (q) { const k = q.exam + '|' + q.src; groups[k] = groups[k] || { ex: q.exam, src: q.src, n: 0 }; groups[k].n++; });
       h += '<h3>가져온 묶음</h3>' + Object.keys(groups).sort(function (a, b) { return a.localeCompare(b, 'ko', { numeric: true }); }).map(function (k) {
@@ -766,6 +973,7 @@
         return '<div class="my-q between"><span>' + esc(g.src) + ' <span class="muted">· ' + esc(examName(g.ex)) + ' · ' + g.n + '문제</span></span>' +
           '<button class="btn ghost danger" data-act="del-src" data-ex="' + g.ex + '" data-src="' + esc(g.src) + '">' + (resetArmed === 'src:' + k ? '한 번 더 누르면 삭제' : '삭제') + '</button></div>';
       }).join('');
+      h += '<button class="btn danger block" data-act="del-imp-all">' + (resetArmed === 'imp-all' ? '정말 모두 지울까요? 한 번 더 누르세요' : '가져온 문제 모두 삭제') + '</button>';
     }
     h += '</section>';
 
@@ -792,7 +1000,7 @@
     }
     h += '</section>';
 
-    h += '<section class="card"><h2>기록 백업 · 복원</h2><p class="muted">풀이 기록, ★, 메모, 가져온 문제까지 파일 하나로 옮깁니다. 회사 PC와 휴대폰을 오갈 때 쓰세요.</p>' +
+    h += '<section class="card"><h2>기록 백업 · 복원</h2><p class="muted">풀이 기록, ★, 메모, 직접 입력한 문제를 파일 하나로 옮깁니다. 회사 PC와 휴대폰을 오갈 때 쓰세요. 가져온 기출은 백업에 넣지 않으니 다른 기기에서는 같은 기출 파일을 한 번 더 가져오세요(문제 번호가 같아 풀이 기록이 그대로 이어집니다).</p>' +
       '<div class="grid2"><button class="btn" data-act="backup">백업 파일 받기</button><label class="btn" for="restore-file">백업 불러오기</label></div>' +
       '<input type="file" id="restore-file" accept="application/json,.json" data-change="restore" hidden></section>';
 
@@ -825,7 +1033,12 @@
     toast('저장했습니다.');
     const y = window.scrollY; R.settings(); window.scrollTo(0, y);
   }
-  function backup() { download('kisa-study-backup-' + today() + '.json', JSON.stringify(store, null, 2), 'application/json'); }
+  function backup() {
+    // 가져온 문제 중 고정 번호가 없는 것(엑셀·CSV로 넣은 작은 묶음)만 함께 담는다
+    const small = imported.filter(function (q) { return !q.fixed; });
+    const data = Object.assign({}, store, { custom: store.custom.concat(small) });
+    download('kisa-study-backup-' + today() + '.json', JSON.stringify(data, null, 1), 'application/json');
+  }
   function restore(file) {
     if (!file) return;
     const fr = new FileReader();
@@ -834,10 +1047,14 @@
         const data = JSON.parse(decodeFile(fr.result));
         if (!data || typeof data !== 'object' || !data.stats) throw new Error('형식이 다릅니다');
         store = normalize(data);
+        const imp = store.custom.filter(function (q) { return q.imp; });
+        store.custom = store.custom.filter(function (q) { return !q.imp; });
+        const have = {};
+        imported.forEach(function (q) { have[q.id] = true; });
+        imp.forEach(function (q) { if (!have[q.id]) imported.push(q); });
         save();
         cardState = null;
-        toast('백업을 불러왔습니다.');
-        R.settings();
+        (imp.length ? saveImported() : Promise.resolve(true)).then(function () { toast('백업을 불러왔습니다.'); R.settings(); });
       } catch (e) { toast('불러오지 못했습니다: 백업 파일이 맞는지 확인하세요.'); }
     };
     fr.readAsArrayBuffer(file);
@@ -849,6 +1066,14 @@
     const i = el && el.getAttribute && el.getAttribute('data-i');
     if (i !== null && i !== undefined && i !== '') return session.items[+i];
     return session.items[session.i];
+  }
+  function dropImported(gone) {
+    if (!gone.length) return;
+    const ids = {};
+    gone.forEach(function (q) { ids[q.id] = true; delete store.stats[q.id]; delete store.marks[q.id]; delete store.notes[q.id]; });
+    imported = imported.filter(function (q) { return !ids[q.id]; });
+    save();
+    saveImported().then(function () { toast(gone.length + '문제를 지웠습니다.'); if (currentTab() === 'settings') R.settings(); });
   }
   function armOnce(key, fn) {
     if (resetArmed !== key) { resetArmed = key; R.settings(); setTimeout(function () { if (resetArmed === key) { resetArmed = false; } }, 5000); return; }
@@ -953,6 +1178,12 @@
       if (cardState) cardState.noteFlip = {};
       cardsKeep();
     },
+    'note-print': function () {
+      store.pref.noteShow = true; save();
+      if (cardState) cardState.noteFlip = {};
+      R.cards();
+      setTimeout(function () { window.print(); }, 60);
+    },
     'note-flip': function (el) {
       if (!cardState) return;
       const id = el.getAttribute('data-id');
@@ -996,12 +1227,11 @@
     'del-src': function (el) {
       const ex = el.getAttribute('data-ex'), src = el.getAttribute('data-src');
       armOnce('src:' + ex + '|' + src, function () {
-        const gone = store.custom.filter(function (q) { return q.imp && q.exam === ex && q.src === src; });
-        gone.forEach(function (q) { delete store.stats[q.id]; delete store.marks[q.id]; delete store.notes[q.id]; });
-        store.custom = store.custom.filter(function (q) { return !(q.imp && q.exam === ex && q.src === src); });
-        save(); toast(gone.length + '문제를 지웠습니다.'); R.settings();
+        const gone = imported.filter(function (q) { return q.exam === ex && q.src === src; });
+        dropImported(gone);
       });
     },
+    'del-imp-all': function () { armOnce('imp-all', function () { dropImported(imported.slice()); }); },
     'template': function () { download('문제_가져오기_양식.csv', templateCsv(), 'text/csv;charset=utf-8'); },
     'import-paste': function () { importText(document.getElementById('import-text').value, '붙여 넣은 내용'); },
     'export-custom': function () {
@@ -1047,12 +1277,11 @@
       restore(el.files && el.files[0]);
       el.value = '';
     } else if (ch === 'import-file') {
-      const file = el.files && el.files[0];
+      const files = Array.prototype.slice.call(el.files || []);
       el.value = '';
-      if (!file) return;
-      const fr = new FileReader();
-      fr.onload = function () { importText(decodeFile(fr.result), esc(file.name)); };
-      fr.readAsArrayBuffer(file);
+      importFiles(files);
+    } else if (ch === 'pref-src') {
+      store.pref.src = el.value; save(); rerender();
     }
   });
   let memoTimer = null;
@@ -1092,5 +1321,6 @@
     }
   });
 
-  route();
+  view.innerHTML = '<section class="card"><p class="muted">불러오는 중…</p></section>';
+  loadImported().then(route, route);
 })();

@@ -228,6 +228,23 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-variant-numeric: ta
 .note-mark { flex: none; border: 1px solid var(--line); background: var(--surface); color: var(--muted); border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .note-mark.on { color: var(--ok); border-color: var(--ok); font-weight: 700; }
 .note-row.known .note-front { color: var(--muted); }
+.note-ch { margin: 18px 0 2px; padding: 6px 10px; border-radius: 8px; background: var(--accent-weak); color: var(--accent); font-weight: 800; font-size: 14px; }
+.notes .note-ch:first-of-type { margin-top: 6px; }
+.print-only { display: none; }
+
+@media print {
+  :root { --bg: #fff; --surface: #fff; --text: #000; --muted: #444; --line: #bbb; --accent: #000; --accent-weak: #eee; }
+  html, body { background: #fff !important; color: #000; }
+  .topbar, .tabbar, .toast, .no-print, .note-mark, .note-hint { display: none !important; }
+  main, #view { padding: 0 !important; margin: 0 !important; }
+  .card.notes { box-shadow: none; border: 0; padding: 0; margin: 0; column-count: 2; column-gap: 8mm; }
+  .print-only { display: block; font-size: 18px; margin: 0 0 8px; column-span: all; }
+  .note-ch { background: none; border-bottom: 2px solid #000; border-radius: 0; padding: 4px 0; margin-top: 14px; break-after: avoid; }
+  .note-row { padding: 6px 0; break-inside: avoid; cursor: default; }
+  .note-row.known .note-front { color: #000; }
+  .note-back { font-size: 13px; line-height: 1.6; margin-top: 2px; }
+  .note-front { font-size: 14px; }
+}
 
 /* 계획 */
 .week-title { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
@@ -283,3 +300,15 @@ textarea { min-height: 84px; resize: vertical; }
 
 .noscript { padding: 16px; text-align: center; }
 .empty { text-align: center; color: var(--muted); padding: 18px 0; }
+
+/* 가져온 기출의 그림 (흰 바탕 그림이라 어두운 화면에서도 흰 판 위에 둔다) */
+.figs { margin: -4px 0 12px; }
+.qfig { display: block; max-width: 100%; height: auto; margin: 6px 0; background: #fff; border-radius: 6px; padding: 4px; }
+.ofig { display: block; max-width: 100%; height: auto; margin-top: 4px; background: #fff; border-radius: 6px; padding: 3px; }
+.opt .otxt { min-width: 0; }
+.explain .qfig { margin: 8px 0 4px; }
+.pg-note { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
+.src-select { width: 100%; margin: 0 0 10px; }
+.report hr { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
+.q-tag { display: inline-block; margin-top: 10px; padding: 3px 8px; border-radius: 6px; font-size: 12.5px; font-weight: 700; color: var(--ng); background: var(--ng-weak); }
+.q-tag + .q { margin-top: 8px; }
