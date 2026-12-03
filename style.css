@@ -352,3 +352,7 @@ textarea { min-height: 84px; resize: vertical; }
 .bk-foot { margin-top: 8px; }
 .bk-mark-txt { margin: 10px 0 0; font-size: 12px; }
 .star.on { color: #e6a700; }
+.vault { border: 2px solid var(--accent); }
+.vault-msg { min-height: 1.2em; font-size: 13.5px; color: var(--muted); }
+.vault-msg.fail { color: var(--ng); }
+.chip.old { opacity: .75; border-style: dashed; }

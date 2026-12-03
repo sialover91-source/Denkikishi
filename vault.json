@@ -1,0 +1,26 @@
+{
+ "format": "kisa-vault",
+ "v": 1,
+ "id": "7cbc42df3cd3",
+ "kdf": {
+  "name": "PBKDF2",
+  "hash": "SHA-256",
+  "iter": 310000,
+  "salt": "X5t1UhCx9Nr78AIj/P+8Zg=="
+ },
+ "check": "FD0ZB3PucMVmQO27ofVDMaY72CqEFdWounuvWZoq4OvACiQcWbpkYLg=",
+ "files": [
+  {
+   "f": "vault-1.bin",
+   "size": 4924137
+  },
+  {
+   "f": "vault-2.bin",
+   "size": 13425758
+  },
+  {
+   "f": "vault-3.bin",
+   "size": 10017067
+  }
+ ]
+}

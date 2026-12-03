@@ -147,6 +147,9 @@
   const EXAM_IDS = Object.keys(D.exams);
   function examName(ex) { return D.exams[ex] ? D.exams[ex].name : ex; }
   function subjects(ex) { return D.exams[ex] ? D.exams[ex].subjects : []; }
+  // old: 출제기준에서 빠진 옛 과목 — '전체'·모의고사에서 빼고, 문제가 있을 때만 따로 고를 수 있게 보인다
+  function oldSub(ex, id) { return subjects(ex).some(function (s) { return s.id === id && s.old; }); }
+  function visSubs(ex) { return subjects(ex).filter(function (s) { return !s.old || allQ().some(function (q) { return q.exam === ex && q.subject === s.id; }); }); }
   function subjName(ex, id) {
     const s = subjects(ex).filter(function (x) { return x.id === id; })[0];
     return s ? s.name : id;
@@ -178,7 +181,7 @@
   function pool(ex, sub, src) {
     src = src || 'all';
     return allQ().filter(function (q) {
-      return q.exam === ex && (!sub || sub === 'all' || q.subject === sub) && srcMatch(q, src);
+      return q.exam === ex && ((!sub || sub === 'all') ? !oldSub(ex, q.subject) : q.subject === sub) && srcMatch(q, src);
     });
   }
   function st(id) { return store.stats[id]; }
@@ -220,6 +223,7 @@
     let h = q.e ? fmt(q.e) : '';
     if (q.ei) h += figs(q.ei, 'qfig');
     if (q.old) h += '<div class="pg-note">2021년 KEC 시행 전 기출입니다. 수치·용어가 현행 KEC와 다를 수 있습니다.</div>';
+    if (q.note) h += '<div class="pg-note">' + esc(q.note) + '</div>';
     if (q.pg) h += '<div class="pg-note">원문: 해설집 ' + esc(q.pg) + '쪽' + (q.chk ? ' · 수식·그림이 복잡한 문제라 원문과 함께 보세요' : '') + '</div>';
     return h;
   }
@@ -328,7 +332,7 @@
   }
   function metaLine(q, idxText) {
     return '<div class="quiz-head"><div class="row"><span class="pill">' + esc(examName(q.exam) + ' · ' + subjName(q.exam, q.subject)) + '</span>' +
-      (q.src ? '<span class="src-tag">' + esc(q.src) + (q.no ? ' ' + q.no + '번' : '') + '</span>' : (q.custom ? '<span class="src-tag">내 문제</span>' : '')) + '</div>' +
+      (q.src ? '<span class="src-tag">' + esc(q.src) + (q.no ? ' ' + q.no + '번' : '') + (q.osub ? ' · ' + esc(q.osub) : '') + '</span>' : (q.custom ? '<span class="src-tag">내 문제</span>' : '')) + '</div>' +
       '<div class="row">' + (idxText ? '<span class="muted">' + idxText + '</span>' : '') + starBtn(q) + '</div></div>';
   }
   // 보기 목록. reveal: 정답 표시 여부, actName: 누를 때 동작, extra: 추가 속성
@@ -349,7 +353,7 @@
     if (!answered) head = '<strong class="info-h">정답</strong>' + ansLabel(it) + optHtml(q, q.a);
     else head = it.pick === q.a ? '<strong>정답</strong>' : '<strong>오답</strong>' + '<span class="muted">정답: </span>' + ansLabel(it) + optHtml(q, q.a);
     const cls = !answered ? 'info' : (it.pick === q.a ? 'ok' : 'ng');
-    const body = (q.e || q.ei || q.pg || q.old) ? expBody(q) : '<span class="muted">해설이 없습니다. 교재 해설을 보고 메모에 적어 두세요.</span>';
+    const body = (q.e || q.ei || q.pg || q.old || q.note) ? expBody(q) : '<span class="muted">해설이 없습니다. 교재 해설을 보고 메모에 적어 두세요.</span>';
     return '<div class="explain ' + cls + '"><div class="exp-head">' + head + '</div><div class="exp-body">' + body + '</div></div>';
   }
   function memoHtml(it, idxAttr) {
@@ -363,7 +367,7 @@
 
   /* ───────── 홈 ───────── */
   R.home = function () {
-    let h = '';
+    let h = vaultCard(false);
     const up = D.ddays.filter(function (d) { return daysUntil(d.date) >= 0; }).slice(0, 3);
     h += '<section class="card"><h2>다가오는 일정</h2>' + (up.length ? up.map(function (d) {
       const n = daysUntil(d.date);
@@ -387,7 +391,7 @@
     if (w) h += weekCard(w.it, true, true);
 
     h += '<section class="card"><h2>과목별 진도</h2>' + EXAM_IDS.map(function (ex) {
-      return '<h3>' + esc(examName(ex)) + '</h3>' + subjects(ex).map(function (s) {
+      return '<h3>' + esc(examName(ex)) + '</h3>' + visSubs(ex).map(function (s) {
         const qs = pool(ex, s.id);
         let seen = 0, n = 0, c = 0;
         qs.forEach(function (q) { const x = st(q.id); if (x) { seen++; n += x.n; c += x.c; } });
@@ -446,8 +450,8 @@
     const all = pool(p.exam, 'all', p.src);
     h += '<div class="muted">과목</div><div class="chips">' +
       '<button class="chip' + (p.sub === 'all' ? ' on' : '') + '" data-act="pref-sub" data-sub="all">전체<span class="n">' + all.length + '</span></button>' +
-      subjects(p.exam).map(function (s) {
-        return '<button class="chip' + (p.sub === s.id ? ' on' : '') + '" data-act="pref-sub" data-sub="' + s.id + '">' + esc(s.name) + '<span class="n">' + pool(p.exam, s.id, p.src).length + '</span></button>';
+      visSubs(p.exam).map(function (s) {
+        return '<button class="chip' + (p.sub === s.id ? ' on' : '') + (s.old ? ' old' : '') + '" data-act="pref-sub" data-sub="' + s.id + '">' + esc(s.name) + '<span class="n">' + pool(p.exam, s.id, p.src).length + '</span></button>';
       }).join('') + '</div>';
     const qs = pool(p.exam, p.sub, p.src);
     const cnt = {
@@ -506,7 +510,7 @@
     const q = it.q;
     return '<div class="review"><span class="muted">' + esc(subjName(q.exam, q.subject)) + (q.src ? ' · ' + esc(q.src) : '') + '</span>' + qHtml(q) +
       '<div class="ans"><span class="pass">정답</span> ' + ansLabel(it) + optHtml(q, q.a) + (it.pick !== null && it.pick !== q.a ? '<br><span class="fail">내 답</span> ' + pickLabel(it) + optHtml(q, it.pick) : (it.pick === null ? '<br><span class="fail">미응답</span>' : '')) + '</div>' +
-      '<div class="explain ng"><div class="exp-body">' + ((q.e || q.ei || q.pg) ? expBody(q) : '<span class="muted">해설 없음</span>') + '</div></div></div>';
+      '<div class="explain ng"><div class="exp-body">' + ((q.e || q.ei || q.pg || q.note) ? expBody(q) : '<span class="muted">해설 없음</span>') + '</div></div></div>';
   }
 
   /* 목록 보기: 기출 책처럼 문제·정답·해설을 넘겨 보며 가렸다 펼쳤다 한다 */
@@ -550,7 +554,7 @@
   }
   function mockPlan(ex, src) {
     const per = mockPer(src);
-    return subjects(ex).map(function (s) { return { s: s, n: Math.min(per, pool(ex, s.id, src).length) }; });
+    return subjects(ex).filter(function (s) { return !s.old; }).map(function (s) { return { s: s, n: Math.min(per, pool(ex, s.id, src).length) }; });
   }
   R.mock = function () {
     if (session && session.tab === 'mock') { if (session.done) return mockResult(); return mockItem(); }
@@ -937,6 +941,7 @@
       bk.anchor = (c || y) ? { c: c, y: y } : null;
       R.cards();
     },
+    'vault-open': function () { const el = document.getElementById('vault-pw'); openVault(el ? el.value : ''); },
     'bk-toc': function () { bk.mode = 'toc'; R.cards(); },
     'bk-home-toc': function () { store.pref.cardView = 'book'; bk.mode = 'toc'; save(); if (currentTab() === 'cards') R.cards(); else location.hash = 'cards'; },
     'bk-go': function (el) { bookGo(+el.getAttribute('data-d')); },
@@ -981,7 +986,7 @@
     const known = all.filter(function (c) { return store.cards[c.id] === 'known'; }).length;
     let h = '<section class="card' + (p.cardView === 'list' ? ' no-print' : '') + '"><h1>암기 카드</h1>' + examSeg(p.exam, 'pref-exam');
     h += '<div class="chips"><button class="chip' + (p.cardSub === 'all' ? ' on' : '') + '" data-act="card-sub" data-sub="all">전체</button>' +
-      subjects(p.exam).map(function (s) { return '<button class="chip' + (p.cardSub === s.id ? ' on' : '') + '" data-act="card-sub" data-sub="' + s.id + '">' + esc(s.name) + '</button>'; }).join('') +
+      subjects(p.exam).filter(function (s) { return !s.old; }).map(function (s) { return '<button class="chip' + (p.cardSub === s.id ? ' on' : '') + '" data-act="card-sub" data-sub="' + s.id + '">' + esc(s.name) + '</button>'; }).join('') +
       '<button class="chip' + (p.cardUnknown ? ' on' : '') + '" data-act="card-unknown">모르는 카드만</button></div>';
     h += '<p class="muted">외운 카드 ' + known + ' / ' + all.length + '</p>';
     const listMode = p.cardView === 'list';
@@ -1149,6 +1154,8 @@
     if (x.pg && +x.pg > 0) q.pg = +x.pg;
     if (x.chk) q.chk = true;
     if (x.old) q.old = true;
+    if (typeof x.osub === 'string' && x.osub.trim()) q.osub = x.osub.trim().slice(0, 20);
+    if (typeof x.note === 'string' && x.note.trim()) q.note = x.note.trim().slice(0, 160);
     if (typeof x.tag === 'string' && x.tag.trim()) q.tag = x.tag.trim().slice(0, 80);
     return { q: q };
   }
@@ -1203,16 +1210,104 @@
       let data;
       try { data = JSON.parse(t); } catch (e) { return Promise.resolve({ msg: '<span class="fail">' + origin + ': JSON 형식이 올바르지 않습니다.</span>' }); }
       if (data && data.stats && data.pref) return Promise.resolve({ msg: '<span class="fail">' + origin + '은(는) 학습 기록 백업입니다. 아래 "백업 불러오기"를 쓰세요.</span>' });
-      if (data && data.format === 'kisa-study-book') return importBook(data, origin);
-      const arr = Array.isArray(data) ? data : (data && Array.isArray(data.questions) ? data.questions : null);
-      if (!arr) return Promise.resolve({ msg: '<span class="fail">' + origin + ': 문제 배열을 찾지 못했습니다.</span>' });
-      return importItems(arr.map(function (x, i) { const r = objToQuestion(x); r.line = i + 1; return r; }), origin);
+      return importData(data, origin);
     }
     const rows = parseDelimited(t);
     return importItems(rows.map(function (r, i) {
       if (i === 0 && ['시험', 'exam', '종목'].indexOf(normKey(r[0])) >= 0) return { skip: true };
       const res = rowToQuestion(r); res.line = i + 1; return res;
     }), origin);
+  }
+  function importData(data, origin) {
+    if (data && data.format === 'kisa-study-book') return importBook(data, origin);
+    const arr = Array.isArray(data) ? data : (data && Array.isArray(data.questions) ? data.questions : null);
+    if (!arr) return Promise.resolve({ msg: '<span class="fail">' + origin + ': 문제 배열을 찾지 못했습니다.</span>' });
+    return importItems(arr.map(function (x, i) { const r = objToQuestion(x); r.line = i + 1; return r; }), origin);
+  }
+  /* ===== 잠긴 자료(vault): 사이트와 같은 곳에 둔 암호화 파일을 비밀번호로 풀어 이 기기에 저장 =====
+     vault.json(목록·소금값·확인용 암호문) + vault-N.bin(각각 IV 12바이트 + AES-GCM 암호문, 속은 gzip JSON {parts:[…]}) */
+  let vault = null;
+  let vaultBusy = false;
+  function b64Bytes(s) { const bin = atob(s); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
+  function checkVault() {
+    if (!window.fetch) return Promise.resolve();
+    return fetch('vault.json', { cache: 'no-cache' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (m) {
+      if (m && m.format === 'kisa-vault' && Array.isArray(m.files) && m.kdf && m.check) vault = m;
+    }).catch(function () {});
+  }
+  function vaultPending() { return !!vault && store.vaultDone !== vault.id; }
+  function vaultDecrypt(key, bytes) {
+    const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(0, 12) }, key, u.slice(12));
+  }
+  function vaultMsg(t, bad) {
+    const el = document.getElementById('vault-msg');
+    if (el) { el.innerHTML = t; el.className = 'vault-msg' + (bad ? ' fail' : ''); }
+  }
+  function openVault(pw) {
+    if (vaultBusy || !vault) return;
+    if (!window.crypto || !crypto.subtle) { vaultMsg('이 브라우저에서는 잠긴 자료를 열 수 없습니다(https 주소로 여세요).', true); return; }
+    if (typeof DecompressionStream === 'undefined') { vaultMsg('브라우저가 오래되어 열 수 없습니다. 크롬·사파리를 최신으로 업데이트해 주세요.', true); return; }
+    if (!idbOk) { vaultMsg('이 브라우저는 큰 자료 저장(IndexedDB)을 지원하지 않습니다.', true); return; }
+    pw = String(pw || '').normalize('NFC').trim();
+    if (!pw) { vaultMsg('비밀번호를 넣으세요.', true); return; }
+    vaultBusy = true;
+    const man = vault;
+    const btns = document.querySelectorAll('[data-act=vault-open]');
+    Array.prototype.forEach.call(btns, function (b) { b.disabled = true; });
+    vaultMsg('비밀번호 확인 중…');
+    let key;
+    const reps = [];
+    crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']).then(function (base) {
+      return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64Bytes(man.kdf.salt), iterations: man.kdf.iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+    }).then(function (k) {
+      key = k;
+      return vaultDecrypt(k, b64Bytes(man.check)).then(function (p) {
+        if (new TextDecoder().decode(p) !== 'kisa-vault-ok') throw new Error('pw');
+      }, function () { throw new Error('pw'); });
+    }).then(function () {
+      let chain = Promise.resolve();
+      man.files.forEach(function (f, i) {
+        chain = chain.then(function () {
+          vaultMsg('자료 받는 중 ' + (i + 1) + ' / ' + man.files.length + ' … 화면을 끄지 마세요.');
+          return fetch(f.f, { cache: 'no-cache' }).then(function (r) { if (!r.ok) throw new Error('fetch:' + f.f); return r.arrayBuffer(); })
+            .then(function (buf) { return vaultDecrypt(key, buf); })
+            .then(function (plain) { return new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'))).text(); })
+            .then(function (t) {
+              const data = JSON.parse(t);
+              let c2 = Promise.resolve();
+              (Array.isArray(data.parts) ? data.parts : [data]).forEach(function (obj) {
+                c2 = c2.then(function () { return importData(obj, esc(obj.label || '잠긴 자료')); }).then(function (r) { reps.push(r); });
+              });
+              return c2;
+            });
+        });
+      });
+      return chain;
+    }).then(function () {
+      vaultBusy = false;
+      store.vaultDone = man.id; save();
+      const n = imported.length, pages = books.reduce(function (a, b) { return a + b.pages.length; }, 0);
+      importReport = reportHtml(reps);
+      toast('이 기기에 저장했습니다 · 기출 ' + n + '문제 · 요약집 ' + pages + '쪽');
+      rerender();
+    }, function (e) {
+      vaultBusy = false;
+      Array.prototype.forEach.call(document.querySelectorAll('[data-act=vault-open]'), function (b) { b.disabled = false; });
+      if (e && e.message === 'pw') vaultMsg('비밀번호가 맞지 않습니다. 하이픈(-)까지 그대로 넣어 보세요.', true);
+      else if (e && String(e.message).indexOf('fetch:') === 0) vaultMsg('자료 파일을 받지 못했습니다(' + esc(e.message.slice(6)) + '). GitHub에 vault 파일을 모두 올렸는지 확인하세요.', true);
+      else vaultMsg('여는 중에 문제가 생겼습니다. 저장 공간이 부족하거나 파일이 손상됐을 수 있습니다.', true);
+      if (reps.length) importReport = reportHtml(reps);
+    });
+  }
+  function vaultCard(inSettings) {
+    if (!vault) return '';
+    const done = store.vaultDone === vault.id;
+    if (done && !inSettings) return '';
+    return '<section class="card vault"><h2>' + (done ? '잠긴 자료 (이 기기에 받음)' : '🔒 잠긴 학습 자료가 있습니다') + '</h2>' +
+      '<p class="muted">' + (done ? '다른 자료로 바뀌었거나 다시 받고 싶을 때만 비밀번호를 넣으세요.' : '기출문제·요약집이 암호로 잠겨 있습니다. 비밀번호를 한 번 넣으면 이 기기에 저장되고, 다음부터는 바로 열립니다.') + '</p>' +
+      '<div class="bk-search"><input type="password" id="vault-pw" autocomplete="current-password" autocapitalize="none" spellcheck="false" placeholder="비밀번호 (예: abcd-efgh-…)"><button class="btn primary" data-act="vault-open">' + (done ? '다시 받기' : '열기') + '</button></div>' +
+      '<div id="vault-msg" class="vault-msg"></div></section>';
   }
   function showImportReport(reps) {
     importReport = reportHtml(reps);
@@ -1272,7 +1367,7 @@
     const f = store.pref.formExam || 'elec';
     const mine = store.custom.filter(function (q) { return !q.imp; });
 
-    let h = '<section class="card" id="import"><h1>문제 묶음 가져오기</h1>' +
+    let h = vaultCard(true) + '<section class="card" id="import"><h1>문제 묶음 가져오기</h1>' +
       '<p class="small">기출·교재 문제를 엑셀로 정리해 두었다면 한 번에 가져올 수 있습니다. 가져온 문제는 <b>이 브라우저에만</b> 저장되고, 출처(예: 2021년 1회)별로 묶여 문제풀이·목록 보기·회차 모의고사에 나옵니다.</p>' +
       '<p class="small warn">기출문제와 교재 문제·해설은 저작권이 있습니다. 개인 학습용으로 이 브라우저에만 두고, 공개 저장소의 data.js에는 올리지 마세요.</p>' +
       '<div class="cols-hint">' + IMPORT_COLS.map(function (c, i) { return '<span>' + (i + 1) + '. ' + c + '</span>'; }).join('') + '</div>' +
@@ -1624,6 +1719,7 @@
   });
   view.addEventListener('keydown', function (ev) {
     if (ev.key === 'Enter' && ev.target.id === 'bk-q') { ev.preventDefault(); ACT['bk-search'](); return; }
+    if (ev.key === 'Enter' && ev.target.id === 'vault-pw') { ev.preventDefault(); ACT['vault-open'](); return; }
     if (ev.key !== 'Enter' || !ev.target.getAttribute) return;
     const act = ev.target.getAttribute('data-act');
     if (act === 'flip') { ev.preventDefault(); ACT.flip(); }
@@ -1673,5 +1769,5 @@
   });
 
   view.innerHTML = '<section class="card"><p class="muted">불러오는 중…</p></section>';
-  loadImported().then(loadBooks).then(route, route);
+  loadImported().then(loadBooks).then(function () { route(); return checkVault(); }).then(function () { if (vaultPending() && currentTab() === 'home') R.home(); }, route);
 })();
