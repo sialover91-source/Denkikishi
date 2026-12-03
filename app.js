@@ -376,6 +376,12 @@
       '<button class="btn primary" data-act="quick" data-ex="energy">에너지 5문제</button></div>' +
       '<button class="btn block" data-act="wrong-all"' + (reviewN ? '' : ' disabled') + '>오답노트·★ 다시 풀기 (' + reviewN + ')</button>' +
       '<p class="muted" style="margin-top:10px">오늘 푼 문제 ' + (store.days[today()] || 0) + '개</p></section>';
+    if (books.length) {
+      const b0 = curBook();
+      const pos = (store.bookPos || {})[b0.id];
+      h += '<section class="card"><h2>요약집</h2><div class="grid2"><button class="btn primary" data-act="bk-resume">' + (pos ? '이어 보기 · ' + pos + '쪽' : esc(b0.short) + ' 펴기') + '</button>' +
+        '<button class="btn" data-act="bk-home-toc">목차·찾기</button></div></section>';
+    }
 
     const w = currentWeek();
     if (w) h += weekCard(w.it, true, true);
@@ -655,8 +661,319 @@
     if (p.cardUnknown) list = list.filter(function (c) { return store.cards[c.id] !== 'known'; });
     cardState = { key: p.exam + '|' + (p.cardSub || 'all') + '|' + (p.cardUnknown ? 1 : 0), list: list, i: 0, flipped: false };
   }
+  /* ===== 요약집(책) 보기 =====
+     가져온 책은 IndexedDB에 둔다. 'books' = 책 목록(목차·찾기용 글), 'bimg:<책>:<쪽>' = 그 쪽의 단 그림들. */
+  let books = [];
+  const bk = { mode: 'toc', n: null, q: '', anchor: null, open: {} };
+  function idbPutMany(entries, dels) {
+    return idb().then(function (db) {
+      return new Promise(function (res, rej) {
+        const tx = db.transaction('kv', 'readwrite');
+        const os = tx.objectStore('kv');
+        (entries || []).forEach(function (e) { os.put(e[1], e[0]); });
+        (dels || []).forEach(function (k) { os.delete(k); });
+        tx.oncomplete = function () { res(true); };
+        tx.onerror = function () { rej(tx.error); };
+        tx.onabort = function () { rej(tx.error || new Error('abort')); };
+      });
+    });
+  }
+  function loadBooks() {
+    if (!idbOk) return Promise.resolve();
+    return idbGet('books').then(function (b) { books = Array.isArray(b) ? b : []; }, function () { books = []; });
+  }
+  function bookMeta(id) { return books.filter(function (b) { return b.id === id; })[0] || null; }
+  function curBook() {
+    const p = store.pref;
+    let b = bookMeta(p.bookId);
+    if (!b && books.length) { b = books[0]; p.bookId = b.id; }
+    return b;
+  }
+  function bookPages(b) { return b.pages.map(function (pg) { return pg.n; }); }
+  function importBook(data, origin) {
+    if (!idbOk) return Promise.resolve({ msg: '<span class="fail">' + origin + ': 이 브라우저는 요약집 저장(IndexedDB)을 지원하지 않습니다.</span>' });
+    if (typeof data.id !== 'string' || !/^[A-Za-z0-9_-]{3,40}$/.test(data.id) || !Array.isArray(data.pages)) {
+      return Promise.resolve({ msg: '<span class="fail">' + origin + ': 요약집 형식이 올바르지 않습니다.</span>' });
+    }
+    const str = function (v, n) { return typeof v === 'string' ? v.slice(0, n) : ''; };
+    let b = bookMeta(data.id);
+    if (!b) {
+      b = { id: data.id, pages: [] };
+      books.push(b);
+    }
+    b.title = str(data.title, 80) || b.title || '요약집';
+    b.short = str(data.short, 20) || b.short || '요약집';
+    b.exam = D.exams[data.exam] ? data.exam : (b.exam || 'elec');
+    b.mark = str(data.mark, 120) || b.mark || '';
+    b.notice = str(data.notice, 120) || b.notice || '';
+    b.pageCount = +data.pageCount > 0 ? +data.pageCount : (b.pageCount || 0);
+    const puts = [];
+    let n = 0, bad = 0;
+    const byN = {};
+    b.pages.forEach(function (pg) { byN[pg.n] = pg; });
+    data.pages.forEach(function (pg) {
+      const num = +pg.n;
+      const cols = Array.isArray(pg.cols) ? pg.cols.slice(0, 3).map(function (u) { return okImg(u) ? u : null; }) : [];
+      if (!(num > 0 && num < 5000) || !cols.some(Boolean)) { bad++; return; }
+      const hs = (Array.isArray(pg.h) ? pg.h : []).slice(0, 40).filter(function (h) { return h && typeof h.t === 'string'; }).map(function (h) {
+        const o = { c: Math.max(0, Math.min(2, +h.c || 0)), y: Math.max(0, Math.min(1, +h.y || 0)), l: h.l === 1 ? 1 : 2, t: h.t.slice(0, 80) };
+        if (h.hot === 1 || h.hot === 2) o.hot = h.hot;
+        return o;
+      });
+      byN[num] = { n: num, subj: typeof pg.subj === 'string' ? pg.subj : '', h: hs, text: str(pg.text, 8000), cols: cols.length };
+      puts.push(['bimg:' + b.id + ':' + num, cols]);
+      n++;
+    });
+    b.pages = Object.keys(byN).map(function (k) { return byN[k]; }).sort(function (x, y) { return x.n - y.n; });
+    if (!n) return Promise.resolve({ msg: '<span class="fail">' + origin + ': 가져올 쪽이 없습니다.</span>' });
+    puts.push(['books', books]);
+    return idbPutMany(puts).then(function () {
+      bk.search = null;
+      return { msg: '<strong>' + origin + '</strong>에서 요약집 “' + esc(b.short) + '” ' + n + '쪽을 가져왔습니다 (지금 ' + b.pages.length + '쪽' + (b.pageCount ? ' / 원본 ' + b.pageCount + '쪽' : '') + ').' + (bad ? '<br>그림이 없는 쪽 ' + bad + '개는 건너뛰었습니다.' : '') + '<br><span class="muted">암기 → 요약집에서 봅니다.</span>', added: 0, booked: n };
+    }, function () {
+      return loadBooks().then(function () { return { msg: '<strong class="fail">' + origin + ': 저장 공간이 부족해 요약집을 가져오지 못했습니다.</strong>' }; });
+    });
+  }
+  function deleteBook(id) {
+    const b = bookMeta(id);
+    if (!b) return Promise.resolve();
+    const dels = b.pages.map(function (pg) { return 'bimg:' + id + ':' + pg.n; });
+    books = books.filter(function (x) { return x.id !== id; });
+    delete (store.bookPos || {})[id];
+    delete (store.bookMarks || {})[id];
+    save();
+    return idbPutMany([['books', books]], dels);
+  }
+  // 그 쪽(n)·단(c)·높이(y) 바로 앞의 장·절 제목
+  function whereOf(b, n, c, y) {
+    let ch = null, sec = null;
+    for (let i = 0; i < b.pages.length && b.pages[i].n <= n; i++) {
+      const pg = b.pages[i];
+      pg.h.forEach(function (h) {
+        if (pg.n === n && (h.c > c || (h.c === c && h.y > y + 0.0001))) return;
+        if (h.l === 1) { ch = h; sec = null; } else sec = h;
+      });
+    }
+    return { ch: ch, sec: sec };
+  }
+  function hotBadge(h) { return h.hot === 2 ? '<span class="bk-hot hot2">최빈출</span>' : h.hot === 1 ? '<span class="bk-hot">빈출</span>' : ''; }
+  function openBtn(n, c, y, inner, cls) {
+    return '<button type="button" class="bk-row' + (cls ? ' ' + cls : '') + '" data-act="bk-open" data-n="' + n + '" data-c="' + (c || 0) + '" data-y="' + (y || 0) + '">' + inner + '</button>';
+  }
+  function bookTocHtml(b) {
+    const p = store.pref;
+    const sub = p.bookSub || 'all';
+    const pos = (store.bookPos || {})[b.id];
+    const marks = ((store.bookMarks || {})[b.id] || []).slice().sort(function (x, y) { return x - y; });
+    let h = '';
+    if (books.length > 1) {
+      h += '<div class="chips">' + books.map(function (x) {
+        return '<button class="chip' + (x.id === b.id ? ' on' : '') + '" data-act="bk-book" data-id="' + esc(x.id) + '">' + esc(x.short) + '<span class="n">' + x.pages.length + '쪽</span></button>';
+      }).join('') + '</div>';
+    }
+    h += '<p class="muted bk-title">' + esc(b.title) + (b.pageCount && b.pages.length < b.pageCount - 8 ? ' · ' + b.pages.length + '쪽만 들어 있음' : '') + '</p>';
+    h += '<div class="bk-search"><input type="search" id="bk-q" enterkeyhint="search" placeholder="찾을 낱말 (예: 정전 응력, 루스, 지지선)" value="' + esc(bk.q || '') + '"><button class="btn" data-act="bk-search">찾기</button></div>';
+    if (pos) h += '<button class="btn primary block" data-act="bk-open" data-n="' + pos + '">이어 보기 · ' + pos + '쪽</button>';
+    if (marks.length) h += '<div class="muted" style="margin-top:10px">★ 표시한 쪽</div><div class="chips">' + marks.map(function (n) { return '<button class="chip" data-act="bk-open" data-n="' + n + '">' + n + '쪽</button>'; }).join('') + '</div>';
+    const subs = subjects(b.exam).filter(function (s) { return b.pages.some(function (pg) { return pg.subj === s.id; }); });
+    h += '<div class="chips"><button class="chip' + (sub === 'all' ? ' on' : '') + '" data-act="bk-sub" data-sub="all">전체</button>' +
+      subs.map(function (s) { return '<button class="chip' + (sub === s.id ? ' on' : '') + '" data-act="bk-sub" data-sub="' + s.id + '">' + esc(s.name) + '</button>'; }).join('') +
+      '<button class="chip' + (p.bookHot ? ' on' : '') + '" data-act="bk-hot">빈출 절만</button></div></section>';
+    // 목차
+    const pages = b.pages.filter(function (pg) { return sub === 'all' || pg.subj === sub; });
+    if (!pages.length) return h + '<section class="card"><p class="empty">이 과목 쪽이 없습니다.</p></section>';
+    let out = '';
+    let curSubj = null, chOpen = false;
+    const closeCh = function () { if (chOpen) { out += '</div></details>'; chOpen = false; } };
+    if (p.bookHot) {
+      let rows = '';
+      pages.forEach(function (pg) {
+        if (pg.subj !== curSubj) { curSubj = pg.subj; rows += '<h2 class="bk-subj">' + esc(subjName(b.exam, pg.subj) || '') + '</h2>'; }
+        pg.h.forEach(function (x) { if (x.l === 2 && x.hot) rows += openBtn(pg.n, x.c, x.y, '<span class="bk-t">' + esc(x.t) + hotBadge(x) + '</span><span class="bk-pg">' + pg.n + '</span>', 'bk-sec'); });
+      });
+      return h + '<section class="card bk-toc">' + (rows || '<p class="empty">빈출 표시가 없습니다.</p>') + '</section>';
+    }
+    let lead = true;
+    pages.forEach(function (pg) {
+      if (pg.subj !== curSubj) { closeCh(); curSubj = pg.subj; lead = true; out += '<h2 class="bk-subj">' + esc(subjName(b.exam, pg.subj) || '') + '</h2>'; }
+      pg.h.forEach(function (x) {
+        if (x.l === 1) {
+          closeCh();
+          const key = b.id + ':' + pg.n + ':' + x.c + ':' + x.y;
+          const secN = 0;
+          out += '<details class="bk-ch"' + (bk.open[key] ? ' open' : '') + ' data-key="' + esc(key) + '"><summary><span class="bk-t">' + esc(x.t) + '</span><span class="bk-pg">' + pg.n + '</span></summary><div class="bk-secs">' +
+            openBtn(pg.n, x.c, x.y, '<span class="bk-t">이 장 처음부터 보기</span><span class="bk-pg">' + pg.n + '</span>', 'bk-sec bk-first');
+          chOpen = true; lead = false;
+        } else {
+          if (!chOpen) { out += '<details class="bk-ch" open><summary><span class="bk-t">(앞쪽에서 이어짐)</span></summary><div class="bk-secs">'; chOpen = true; }
+          out += openBtn(pg.n, x.c, x.y, '<span class="bk-t">' + esc(x.t) + hotBadge(x) + '</span><span class="bk-pg">' + pg.n + '</span>', 'bk-sec');
+        }
+      });
+    });
+    closeCh();
+    return h + '<section class="card bk-toc">' + out + '</section>';
+  }
+  function bookSearch(b, q) {
+    const chars = q.replace(/\s+/g, '').split('');
+    if (!chars.length) return [];
+    const re = new RegExp(chars.map(function (ch) { return ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('\\s*'), 'i');
+    const res = [];
+    b.pages.forEach(function (pg) {
+      pg.h.forEach(function (h) { if (re.test(h.t)) res.push({ kind: 'h', pg: pg, h: h }); });
+    });
+    b.pages.forEach(function (pg) {
+      const m = re.exec(pg.text || '');
+      if (!m) return;
+      const s = Math.max(0, m.index - 28), e = Math.min(pg.text.length, m.index + m[0].length + 40);
+      res.push({ kind: 't', pg: pg, snip: (s > 0 ? '…' : '') + esc(pg.text.slice(s, m.index)) + '<mark>' + esc(m[0]) + '</mark>' + esc(pg.text.slice(m.index + m[0].length, e)) + (e < pg.text.length ? '…' : '') });
+    });
+    return res;
+  }
+  function bookSearchHtml(b) {
+    const res = bookSearch(b, bk.q);
+    let h = '<section class="card"><div class="bk-bar"><button class="btn ghost" data-act="bk-toc">← 목차</button><span class="bk-pn">“' + esc(bk.q) + '” ' + res.length + '곳</span></div>' +
+      '<div class="bk-search"><input type="search" id="bk-q" enterkeyhint="search" value="' + esc(bk.q) + '"><button class="btn" data-act="bk-search">찾기</button></div></section>';
+    if (!res.length) return h + '<section class="card"><p class="empty">찾은 곳이 없습니다. 낱말을 짧게 바꿔 보세요(수식 기호는 찾기 어렵습니다).</p></section>';
+    h += '<section class="card bk-toc">';
+    res.slice(0, 80).forEach(function (r) {
+      const sn = esc(subjName(b.exam, r.pg.subj) || '');
+      if (r.kind === 'h') h += openBtn(r.pg.n, r.h.c, r.h.y, '<span class="bk-t"><b>' + esc(r.h.t) + '</b>' + hotBadge(r.h) + '<br><span class="muted">' + sn + (r.h.l === 1 ? ' · 장 제목' : ' · 절 제목') + '</span></span><span class="bk-pg">' + r.pg.n + '</span>', 'bk-sec');
+      else {
+        const w = whereOf(b, r.pg.n, 1, 1);
+        h += openBtn(r.pg.n, 0, 0, '<span class="bk-t"><span class="muted">' + sn + (w.ch ? ' · ' + esc(w.ch.t) : '') + '</span><br>' + r.snip + '</span><span class="bk-pg">' + r.pg.n + '</span>', 'bk-sec');
+      }
+    });
+    return h + (res.length > 80 ? '<p class="muted">앞 80곳만 보입니다.</p>' : '') + '</section>';
+  }
+  function bookPageHtml(b) {
+    const ns = bookPages(b);
+    let i = ns.indexOf(bk.n);
+    if (i < 0) { i = 0; bk.n = ns[0]; }
+    const pg = b.pages[i];
+    const marked = ((store.bookMarks || {})[b.id] || []).indexOf(pg.n) >= 0;
+    const w = whereOf(b, pg.n, 0, 0);
+    const chs = pg.h.filter(function (x) { return x.l === 1; });
+    const topCh = chs.length && chs[0].c === 0 && chs[0].y < 0.08 ? chs[0] : w.ch;
+    const lastCh = chs.length ? chs[chs.length - 1] : null;
+    const label = esc(subjName(b.exam, pg.subj) || '') + ' · ' + esc(topCh ? topCh.t : (lastCh ? lastCh.t : '')) + (lastCh && topCh && lastCh !== topCh ? ' → ' + esc(lastCh.t) : '');
+    const bar = function (top) {
+      return '<div class="bk-bar">' + (top ? '<button class="btn ghost" data-act="bk-toc">목차</button>' : '<span></span>') +
+        '<button class="btn ghost" data-act="bk-go" data-d="-1"' + (i === 0 ? ' disabled' : '') + ' aria-label="이전 쪽">◀</button>' +
+        '<span class="bk-pn">' + pg.n + '쪽 <span class="muted">(' + (i + 1) + '/' + ns.length + ')</span></span>' +
+        '<button class="btn ghost" data-act="bk-go" data-d="1"' + (i === ns.length - 1 ? ' disabled' : '') + ' aria-label="다음 쪽">▶</button>' +
+        (top ? '<button class="btn ghost star' + (marked ? ' on' : '') + '" data-act="bk-mark" aria-label="이 쪽 ★">' + (marked ? '★' : '☆') + '</button>' : '<span></span>') + '</div>';
+    };
+    let h = '<section class="card bk-head">' + bar(true) + '<div class="muted bk-where">' + label + '</div></section>';
+    h += '<div class="bk-cols" id="bk-cols" data-n="' + pg.n + '">';
+    for (let c = 0; c < (pg.cols || 2); c++) h += '<div class="bk-col loading" data-act="bk-zoom" data-c="' + c + '"></div>';
+    h += '</div><section class="card bk-foot">' + bar(false) +
+      '<p class="muted bk-mark-txt">원문 ' + pg.n + '쪽 · ' + esc(b.notice || '') + (b.mark ? '<br>' + esc(b.mark) : '') + '</p>' +
+      '<p class="muted">그림을 누르면 크게 보고(가로로 밀기), 다시 누르면 돌아옵니다. 화면을 옆으로 밀어도 쪽이 넘어갑니다.</p></section>';
+    return h;
+  }
+  function fillBookPage(b, n, anchor) {
+    idbGet('bimg:' + b.id + ':' + n).then(function (cols) {
+      const box = document.getElementById('bk-cols');
+      if (!box || +box.getAttribute('data-n') !== n) return;
+      const divs = box.querySelectorAll('.bk-col');
+      let waiting = 0;
+      const done = function () {
+        if (--waiting > 0 || !anchor) return;
+        const d = divs[anchor.c] || divs[0];
+        const img = d && d.querySelector('img');
+        if (!img) return;
+        const y = d.getBoundingClientRect().top + window.scrollY + img.offsetHeight * anchor.y - 150;
+        window.scrollTo(0, Math.max(0, y));
+      };
+      Array.prototype.forEach.call(divs, function (d, c) {
+        d.classList.remove('loading');
+        const u = cols && cols[c];
+        if (!okImg(u)) { d.style.display = 'none'; return; }
+        waiting++;
+        const img = new Image();
+        img.alt = n + '쪽 ' + (c + 1) + '단';
+        img.onload = img.onerror = done;
+        img.src = u;
+        d.appendChild(img);
+      });
+      if (!waiting) done();
+    }, function () { toast('그림을 불러오지 못했습니다.'); });
+  }
+  function bookView(head) {
+    const b = curBook();
+    if (!b) {
+      view.innerHTML = head + '<p class="empty">아직 가져온 요약집이 없습니다.</p>' +
+        '<p class="muted">설정 → 문제 묶음 가져오기 → <b>파일에서 가져오기</b>에서 요약집 파일(요약집_*.json)을 고르세요. 여러 파일을 한꺼번에 골라도 됩니다.</p>' +
+        '<a class="btn block" href="#settings">설정으로 가기</a></section>';
+      return;
+    }
+    if (bk.mode === 'page') {
+      view.innerHTML = bookPageHtml(b);
+      const a = bk.anchor; bk.anchor = null;
+      if (!a) window.scrollTo(0, 0);
+      fillBookPage(b, bk.n, a);
+      store.bookPos = store.bookPos || {};
+      if (store.bookPos[b.id] !== bk.n) { store.bookPos[b.id] = bk.n; save(); }
+      return;
+    }
+    if (bk.mode === 'search' && bk.q) { view.innerHTML = head + '</section>' + bookSearchHtml(b); return; }
+    bk.mode = 'toc';
+    view.innerHTML = head + bookTocHtml(b);
+    if (bk.tocY) { window.scrollTo(0, bk.tocY); bk.tocY = 0; }
+  }
+  function bookGo(d) {
+    const b = curBook(); if (!b) return;
+    const ns = bookPages(b);
+    const i = ns.indexOf(bk.n) + d;
+    if (i < 0 || i >= ns.length) return;
+    bk.n = ns[i]; bk.anchor = null; R.cards();
+  }
+  const BK_ACT = {
+    'bk-open': function (el) {
+      if (bk.mode === 'toc') bk.tocY = window.scrollY;
+      bk.mode = 'page';
+      bk.n = +el.getAttribute('data-n');
+      const c = +el.getAttribute('data-c') || 0, y = +el.getAttribute('data-y') || 0;
+      bk.anchor = (c || y) ? { c: c, y: y } : null;
+      R.cards();
+    },
+    'bk-toc': function () { bk.mode = 'toc'; R.cards(); },
+    'bk-home-toc': function () { store.pref.cardView = 'book'; bk.mode = 'toc'; save(); if (currentTab() === 'cards') R.cards(); else location.hash = 'cards'; },
+    'bk-go': function (el) { bookGo(+el.getAttribute('data-d')); },
+    'bk-mark': function (el) {
+      const b = curBook(); if (!b) return;
+      store.bookMarks = store.bookMarks || {};
+      const m = store.bookMarks[b.id] || (store.bookMarks[b.id] = []);
+      const k = m.indexOf(bk.n);
+      if (k >= 0) m.splice(k, 1); else m.push(bk.n);
+      save();
+      el.classList.toggle('on', k < 0); el.textContent = k < 0 ? '★' : '☆';
+      toast(k < 0 ? bk.n + '쪽에 ★ 표시' : '★ 표시를 뺐습니다');
+    },
+    'bk-zoom': function (el) { el.classList.toggle('zoom'); },
+    'bk-book': function (el) { store.pref.bookId = el.getAttribute('data-id'); bk.mode = 'toc'; save(); R.cards(); },
+    'bk-sub': function (el) { store.pref.bookSub = el.getAttribute('data-sub'); save(); R.cards(); },
+    'bk-hot': function () { store.pref.bookHot = !store.pref.bookHot; save(); R.cards(); },
+    'bk-search': function () {
+      const inp = document.getElementById('bk-q');
+      bk.q = inp ? inp.value.trim() : '';
+      bk.mode = bk.q ? 'search' : 'toc';
+      R.cards(); window.scrollTo(0, 0);
+    },
+    'bk-resume': function () { store.pref.cardView = 'book'; save(); const b = curBook(); if (b) { bk.mode = 'page'; bk.n = (store.bookPos || {})[b.id] || b.pages[0].n; } if (currentTab() === 'cards') R.cards(); else location.hash = 'cards'; },
+    'del-book': function (el) {
+      const id = el.getAttribute('data-id');
+      armOnce('book:' + id, function () { deleteBook(id).then(function () { toast('요약집을 지웠습니다.'); R.settings(); }); });
+    }
+  };
   R.cards = function () {
     const p = store.pref;
+    const seg3 = function (v) {
+      return '<div class="seg seg3"><button type="button" data-act="card-view" data-v="one" class="' + (v === 'one' ? 'on' : '') + '">한 장씩</button>' +
+        '<button type="button" data-act="card-view" data-v="list" class="' + (v === 'list' ? 'on' : '') + '">공식 노트</button>' +
+        '<button type="button" data-act="card-view" data-v="book" class="' + (v === 'book' ? 'on' : '') + '">요약집</button></div>';
+    };
+    if (p.cardView === 'book') { bookView('<section class="card"><h1>요약집</h1>' + seg3('book')); return; }
     if (p.cardSub === undefined) p.cardSub = 'all';
     const key = p.exam + '|' + p.cardSub + '|' + (p.cardUnknown ? 1 : 0);
     if (!cardState || cardState.key !== key) buildCards();
@@ -668,8 +985,7 @@
       '<button class="chip' + (p.cardUnknown ? ' on' : '') + '" data-act="card-unknown">모르는 카드만</button></div>';
     h += '<p class="muted">외운 카드 ' + known + ' / ' + all.length + '</p>';
     const listMode = p.cardView === 'list';
-    h += '<div class="seg"><button type="button" data-act="card-view" data-v="one" class="' + (listMode ? '' : 'on') + '">한 장씩</button>' +
-      '<button type="button" data-act="card-view" data-v="list" class="' + (listMode ? 'on' : '') + '">공식 노트</button></div>';
+    h += seg3(listMode ? 'list' : 'one');
     const cs = cardState;
     if (!cs.list.length) {
       h += '<p class="empty">' + (p.cardUnknown ? '모르는 카드가 없습니다. 잘하셨어요.' : '카드가 없습니다.') + '</p></section>';
@@ -887,6 +1203,7 @@
       let data;
       try { data = JSON.parse(t); } catch (e) { return Promise.resolve({ msg: '<span class="fail">' + origin + ': JSON 형식이 올바르지 않습니다.</span>' }); }
       if (data && data.stats && data.pref) return Promise.resolve({ msg: '<span class="fail">' + origin + '은(는) 학습 기록 백업입니다. 아래 "백업 불러오기"를 쓰세요.</span>' });
+      if (data && data.format === 'kisa-study-book') return importBook(data, origin);
       const arr = Array.isArray(data) ? data : (data && Array.isArray(data.questions) ? data.questions : null);
       if (!arr) return Promise.resolve({ msg: '<span class="fail">' + origin + ': 문제 배열을 찾지 못했습니다.</span>' });
       return importItems(arr.map(function (x, i) { const r = objToQuestion(x); r.line = i + 1; return r; }), origin);
@@ -900,7 +1217,9 @@
   function showImportReport(reps) {
     importReport = reportHtml(reps);
     const n = reps.reduce(function (a, r) { return a + (r.added || 0); }, 0);
+    const nb = reps.reduce(function (a, r) { return a + (r.booked || 0); }, 0);
     if (n) toast(n + '문제를 가져왔습니다.');
+    else if (nb) toast('요약집 ' + nb + '쪽을 가져왔습니다.');
     if (currentTab() === 'settings') R.settings();
     const box = document.getElementById('import-report'); if (box) box.scrollIntoView({ block: 'center' });
   }
@@ -974,6 +1293,12 @@
           '<button class="btn ghost danger" data-act="del-src" data-ex="' + g.ex + '" data-src="' + esc(g.src) + '">' + (resetArmed === 'src:' + k ? '한 번 더 누르면 삭제' : '삭제') + '</button></div>';
       }).join('');
       h += '<button class="btn danger block" data-act="del-imp-all">' + (resetArmed === 'imp-all' ? '정말 모두 지울까요? 한 번 더 누르세요' : '가져온 문제 모두 삭제') + '</button>';
+    }
+    if (books.length) {
+      h += '<h3 style="margin-top:14px">가져온 요약집</h3>' + books.map(function (b) {
+        return '<div class="my-q between"><span>' + esc(b.short) + ' <span class="muted">' + b.pages.length + '쪽' + (b.pageCount ? ' / 원본 ' + b.pageCount + '쪽' : '') + '</span></span>' +
+          '<button class="btn ghost danger" data-act="del-book" data-id="' + esc(b.id) + '">' + (resetArmed === 'book:' + b.id ? '한 번 더 누르면 삭제' : '삭제') + '</button></div>';
+      }).join('');
     }
     h += '</section>';
 
@@ -1171,7 +1496,7 @@
     'flip': function () { if (cardState) { cardState.flipped = !cardState.flipped; R.cards(); } },
     'card-sub': function (el) { store.pref.cardSub = el.getAttribute('data-sub'); save(); R.cards(); },
     'card-unknown': function () { store.pref.cardUnknown = !store.pref.cardUnknown; save(); R.cards(); },
-    'card-view': function (el) { store.pref.cardView = el.getAttribute('data-v'); save(); R.cards(); },
+    'card-view': function (el) { store.pref.cardView = el.getAttribute('data-v'); if (store.pref.cardView === 'book') bk.mode = 'toc'; save(); R.cards(); window.scrollTo(0, 0); },
     'mock-per': function (el) { store.pref.mockPer = +el.getAttribute('data-n'); save(); R.mock(); },
     'note-all': function (el) {
       store.pref.noteShow = el.getAttribute('data-show') === '1'; save();
@@ -1256,6 +1581,7 @@
       });
     }
   };
+  Object.keys(BK_ACT).forEach(function (k) { ACT[k] = BK_ACT[k]; });
   view.addEventListener('click', function (ev) {
     const el = ev.target.closest('[data-act]');
     if (!el || el.disabled) return;
@@ -1297,12 +1623,37 @@
     }, 300);
   });
   view.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && ev.target.id === 'bk-q') { ev.preventDefault(); ACT['bk-search'](); return; }
     if (ev.key !== 'Enter' || !ev.target.getAttribute) return;
     const act = ev.target.getAttribute('data-act');
     if (act === 'flip') { ev.preventDefault(); ACT.flip(); }
     else if (act === 'note-flip') { ev.preventDefault(); ACT['note-flip'](ev.target); }
   });
+  view.addEventListener('toggle', function (ev) {
+    const d = ev.target;
+    if (d && d.classList && d.classList.contains('bk-ch')) { const k = d.getAttribute('data-key'); if (k) bk.open[k] = d.open; }
+  }, true);
+  // 요약집 쪽 넘기기: 옆으로 밀기·화살표 키
+  let touch0 = null;
+  view.addEventListener('touchstart', function (ev) {
+    touch0 = (currentTab() === 'cards' && store.pref.cardView === 'book' && bk.mode === 'page' && ev.touches.length === 1 && !view.querySelector('.bk-col.zoom'))
+      ? { x: ev.touches[0].clientX, y: ev.touches[0].clientY, t: Date.now() } : null;
+  }, { passive: true });
+  view.addEventListener('touchend', function (ev) {
+    if (!touch0 || !ev.changedTouches.length) return;
+    const dx = ev.changedTouches[0].clientX - touch0.x, dy = ev.changedTouches[0].clientY - touch0.y;
+    const quick = Date.now() - touch0.t < 700;
+    touch0 = null;
+    if (quick && Math.abs(dx) > 70 && Math.abs(dy) < 45) bookGo(dx < 0 ? 1 : -1);
+  }, { passive: true });
   document.addEventListener('keydown', function (ev) {
+    if (currentTab() === 'cards' && store.pref.cardView === 'book' && bk.mode === 'page' && !session) {
+      const tg = (ev.target.tagName || '').toLowerCase();
+      if (tg !== 'input' && tg !== 'textarea') {
+        if (ev.key === 'ArrowRight') { bookGo(1); return; }
+        if (ev.key === 'ArrowLeft') { bookGo(-1); return; }
+      }
+    }
     if (!session || session.done || session.layout === 'list') return;
     const tag = (ev.target.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
@@ -1322,5 +1673,5 @@
   });
 
   view.innerHTML = '<section class="card"><p class="muted">불러오는 중…</p></section>';
-  loadImported().then(route, route);
+  loadImported().then(loadBooks).then(route, route);
 })();
