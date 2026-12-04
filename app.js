@@ -11,7 +11,7 @@
   const KEY = 'kisa-study.v1';
   function emptyStore() {
     return {
-      stats: {}, plan: {}, custom: [], cards: {}, days: {}, mocks: [], marks: {}, notes: {},
+      stats: {}, plan: {}, custom: [], cards: {}, days: {}, mocks: [], marks: {}, notes: {}, learnQ: {}, learned: {},
       pref: { exam: 'elec', sub: 'all', mode: 'random', src: 'all', reveal: 'after', listShow: true }
     };
   }
@@ -85,6 +85,7 @@
     });
   }
   function saveImported() {
+    kReset();
     if (idbOk) return idbSet('imported', imported).then(function () { return true; }, function () { return false; });
     return Promise.resolve(save());
   }
@@ -225,6 +226,7 @@
     if (q.old) h += '<div class="pg-note">2021년 KEC 시행 전 기출입니다. 수치·용어가 현행 KEC와 다를 수 있습니다.</div>';
     if (q.note) h += '<div class="pg-note">' + esc(q.note) + '</div>';
     if (q.pg) h += '<div class="pg-note">원문: 해설집 ' + esc(q.pg) + '쪽' + (q.chk ? ' · 수식·그림이 복잡한 문제라 원문과 함께 보세요' : '') + '</div>';
+    h += conceptChips(q);
     return h;
   }
 
@@ -237,6 +239,7 @@
 
   function currentTab() { const h = (location.hash || '#home').slice(1); return R[h] ? h : 'home'; }
   function route() {
+    closeSheet();
     const name = currentTab();
     if (session && session.tab !== name) endSession();
     tabs.forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-tab') === name); });
@@ -248,7 +251,7 @@
   tabs.forEach(function (b) {
     b.addEventListener('click', function () {
       const t = b.getAttribute('data-tab');
-      if (currentTab() === t) { if (session) endSession(); route(); } else { location.hash = t; }
+      if (currentTab() === t) { if (session) endSession(); if (t === 'learn') lr.mode = 'home'; route(); } else { location.hash = t; }
     });
   });
   window.addEventListener('hashchange', route);
@@ -380,6 +383,12 @@
       '<button class="btn primary" data-act="quick" data-ex="energy">에너지 5문제</button></div>' +
       '<button class="btn block" data-act="wrong-all"' + (reviewN ? '' : ' disabled') + '>오답노트·★ 다시 풀기 (' + reviewN + ')</button>' +
       '<p class="muted" style="margin-top:10px">오늘 푼 문제 ' + (store.days[today()] || 0) + '개</p></section>';
+    const kq = queueList(null);
+    if (kq.length) {
+      const top = kq.slice(0, 3).map(function (k) { return esc(cInfo(k).t); }).join(', ');
+      h += '<section class="card"><h2>몰랐던 개념 <span class="muted">' + kq.length + '</span></h2><p class="muted">' + top + (kq.length > 3 ? ' 외' : '') + '</p>' +
+        '<button class="btn primary block" data-act="home-learn">개념 토막으로 공부하기</button></section>';
+    }
     if (books.length) {
       const b0 = curBook();
       const pos = (store.bookPos || {})[b0.id];
@@ -633,7 +642,7 @@
       bySub[k] = bySub[k] || { c: 0, t: 0 };
       bySub[k].t += 1;
       if (it.pick !== null) record(it.q, it.pick === it.q.a);
-      if (it.pick === it.q.a) bySub[k].c += 1;
+      if (it.pick === it.q.a) bySub[k].c += 1; else queueConcept(it.q, 'wrong');
     });
     const rows = subjects(session.ex).filter(function (s) { return bySub[s.id]; }).map(function (s) {
       return { id: s.id, name: s.name, c: bySub[s.id].c, t: bySub[s.id].t, score: pct(bySub[s.id].c, bySub[s.id].t) };
@@ -731,6 +740,7 @@
     b.pages = Object.keys(byN).map(function (k) { return byN[k]; }).sort(function (x, y) { return x.n - y.n; });
     if (!n) return Promise.resolve({ msg: '<span class="fail">' + origin + ': 가져올 쪽이 없습니다.</span>' });
     puts.push(['books', books]);
+    kReset();
     return idbPutMany(puts).then(function () {
       bk.search = null;
       return { msg: '<strong>' + origin + '</strong>에서 요약집 “' + esc(b.short) + '” ' + n + '쪽을 가져왔습니다 (지금 ' + b.pages.length + '쪽' + (b.pageCount ? ' / 원본 ' + b.pageCount + '쪽' : '') + ').' + (bad ? '<br>그림이 없는 쪽 ' + bad + '개는 건너뛰었습니다.' : '') + '<br><span class="muted">암기 → 요약집에서 봅니다.</span>', added: 0, booked: n };
@@ -743,6 +753,7 @@
     if (!b) return Promise.resolve();
     const dels = b.pages.map(function (pg) { return 'bimg:' + id + ':' + pg.n; });
     books = books.filter(function (x) { return x.id !== id; });
+    kReset();
     delete (store.bookPos || {})[id];
     delete (store.bookMarks || {})[id];
     save();
@@ -971,6 +982,387 @@
       armOnce('book:' + id, function () { deleteBook(id).then(function () { toast('요약집을 지웠습니다.'); R.settings(); }); });
     }
   };
+  /* ===== 개념 토막 =====
+     개념 열쇠(key): 't:<id>' = 직접 쓴 개념 토막(D.concepts), '<책id>|<쪽>|<제목 순번>' = 가져온 요약집의 한 절.
+     문제마다 q.k(가져온 기출) 또는 D.klinks[q.id](기본 문제)에 관련 개념 열쇠가 최대 3개 붙어 있다. */
+  const CONCEPTS = {};
+  (D.concepts || []).forEach(function (c) { CONCEPTS['t:' + c.id] = c; });
+  const KEY_RE = /^(t:[A-Za-z0-9_-]{2,40}|[A-Za-z0-9_-]{3,40}\|\d{1,4}\|\d{1,3})$/;
+  const lr = { mode: 'home', key: null, list: null, listName: '', q: '' };
+  let kIdx = null;
+  function kReset() { kIdx = null; }
+  function bookSec(key) {
+    const p = key.split('|');
+    const b = bookMeta(p[0]);
+    if (!b) return null;
+    const n = +p[1], hi = +p[2];
+    const pg = b.pages.filter(function (x) { return x.n === n; })[0];
+    if (!pg || !pg.h[hi]) return null;
+    return { b: b, pg: pg, h: pg.h[hi], hi: hi };
+  }
+  function cInfo(key) {
+    if (!key) return null;
+    if (key.indexOf('t:') === 0) {
+      const c = CONCEPTS[key];
+      return c ? { key: key, kind: 'text', t: c.t, exam: c.exam, subject: c.subject, ch: c.ch, hot: 0, c: c } : null;
+    }
+    const s = bookSec(key);
+    if (!s) return null;
+    const w = whereOf(s.b, s.pg.n, s.h.c, s.h.y);
+    return { key: key, kind: 'book', t: s.h.t, exam: s.b.exam, subject: s.pg.subj, ch: w.ch ? w.ch.t : '', hot: s.h.hot || 0, s: s };
+  }
+  function qKeys(q) {
+    const k = Array.isArray(q.k) ? q.k : ((D.klinks && D.klinks[q.id]) || []);
+    return k.filter(function (x) { return typeof x === 'string' && KEY_RE.test(x) && cInfo(x); });
+  }
+  // 개념 → 관련 문제 목록(all), 그 개념이 첫째로 붙은 문제 수(top)
+  function kIndex() {
+    if (kIdx) return kIdx;
+    kIdx = {};
+    allQ().forEach(function (q) {
+      const ks = Array.isArray(q.k) ? q.k : ((D.klinks && D.klinks[q.id]) || []);
+      ks.forEach(function (k, i) {
+        const e = kIdx[k] || (kIdx[k] = { all: [], top: 0 });
+        e.all.push(q);
+        if (i === 0) e.top += 1;
+      });
+    });
+    return kIdx;
+  }
+  function kCount(key) { const e = kIndex()[key]; return e ? e.all.length : 0; }
+  function kTop(key) { const e = kIndex()[key]; return e ? e.top : 0; }
+  // 몰랐던 개념에 담기: 해설을 먼저 봤거나 틀린 문제의 첫째 개념
+  function queueConcept(q, why) {
+    const ks = qKeys(q);
+    if (!ks.length) return;
+    const k = ks[0];
+    store.learnQ = store.learnQ || {};
+    store.learned = store.learned || {};
+    const e = store.learnQ[k] || (store.learnQ[k] = { n: 0, t: 0 });
+    e.n += 1; e.t = Date.now(); e.why = why;
+    if (store.learned[k]) delete store.learned[k];
+    save();
+  }
+  function queueList(exam) {
+    const Q = store.learnQ || {};
+    return Object.keys(Q).filter(function (k) { const i = cInfo(k); return i && (!exam || i.exam === exam); })
+      .sort(function (a, b) { return (Q[b].n - Q[a].n) || (Q[b].t - Q[a].t); });
+  }
+  function hotTag(info) {
+    if (info.hot === 2) return '<span class="bk-hot hot2">최빈출</span>';
+    if (info.hot === 1) return '<span class="bk-hot">빈출</span>';
+    return '';
+  }
+  function conceptChips(q) {
+    const ks = qKeys(q);
+    if (!ks.length) return '';
+    const Q = store.learnQ || {};
+    return '<div class="kc-row"><span class="kc-lab">관련 개념</span>' + ks.map(function (k) {
+      const i = cInfo(k);
+      return '<button type="button" class="kc' + (Q[k] ? ' queued' : '') + '" data-act="kc-open" data-key="' + esc(k) + '">' + esc(i.t) + '</button>';
+    }).join('') + '</div>';
+  }
+  function textBiteHtml(c) {
+    let h = '<div class="kb"><p class="kb-b">' + fmt(c.b) + '</p>';
+    if (c.f) h += '<div class="kb-f"><div class="kb-lab">공식·핵심 정리</div>' + fmt(c.f) + '</div>';
+    if (c.ex) h += '<details class="kb-ex"><summary>예제 보기</summary><div>' + fmt(c.ex) + '</div></details>';
+    if (c.tr) h += '<div class="kb-tr"><span class="kb-lab">주의</span>' + fmt(c.tr) + '</div>';
+    return h + '</div>';
+  }
+  // 요약집 한 절 = 그 제목부터 다음 제목 앞까지(단·쪽을 넘어갈 수 있음)
+  function secSegments(s) {
+    const b = s.b, segs = [];
+    let pi = b.pages.indexOf(s.pg), c = s.h.c, y0 = s.h.y;
+    for (let guard = 0; guard < 4 && pi < b.pages.length; guard++) {
+      const pg = b.pages[pi];
+      const nexts = pg.h.filter(function (h) { return h.c === c && h.y > y0 + 0.001; }).sort(function (a, x) { return a.y - x.y; });
+      if (nexts.length) { segs.push({ n: pg.n, c: c, y0: y0, y1: nexts[0].y }); break; }
+      segs.push({ n: pg.n, c: c, y0: y0, y1: 1 });
+      if (c + 1 < (pg.cols || 2)) c += 1; else { pi += 1; c = 0; }
+      y0 = 0;
+      if (pi >= b.pages.length) break;
+      const first = b.pages[pi].h.filter(function (h) { return h.c === c; }).sort(function (a, x) { return a.y - x.y; })[0];
+      if (first && first.y < 0.02) break;
+    }
+    return segs;
+  }
+  function bookSecHtml(info) {
+    const segs = secSegments(info.s);
+    return '<div class="kc-crops" data-book="' + esc(info.s.b.id) + '">' + segs.map(function (g) {
+      return '<div class="kc-crop loading" data-n="' + g.n + '" data-c="' + g.c + '" data-y0="' + g.y0 + '" data-y1="' + g.y1 + '"></div>';
+    }).join('') + '</div><p class="muted bk-mark-txt">요약집 ' + segs.map(function (g) { return g.n; }).filter(function (n, i, a) { return a.indexOf(n) === i; }).join('·') + '쪽 · ' + esc(info.s.b.notice || '') + (info.s.b.mark ? '<br>' + esc(info.s.b.mark) : '') + '</p>';
+  }
+  function fillCrops(root) {
+    const boxes = root.querySelectorAll('.kc-crops');
+    Array.prototype.forEach.call(boxes, function (box) {
+      const id = box.getAttribute('data-book');
+      Array.prototype.forEach.call(box.querySelectorAll('.kc-crop'), function (d) {
+        const n = +d.getAttribute('data-n'), c = +d.getAttribute('data-c');
+        const y0 = +d.getAttribute('data-y0'), y1 = +d.getAttribute('data-y1');
+        idbGet('bimg:' + id + ':' + n).then(function (cols) {
+          const u = cols && cols[c];
+          d.classList.remove('loading');
+          if (!okImg(u)) { d.style.display = 'none'; return; }
+          const img = new Image();
+          img.alt = n + '쪽';
+          img.onload = function () {
+            const r = img.naturalHeight / img.naturalWidth;
+            d.style.paddingBottom = Math.max(2, (y1 - y0) * r * 100) + '%';
+            img.style.transform = 'translateY(' + (-y0 * 100) + '%)';
+          };
+          img.src = u;
+          d.appendChild(img);
+        }, function () { d.classList.remove('loading'); d.style.display = 'none'; });
+      });
+    });
+  }
+  function conceptBodyHtml(info) {
+    return info.kind === 'text' ? textBiteHtml(info.c) : bookSecHtml(info);
+  }
+  function crumb(info) {
+    return esc(examName(info.exam)) + ' · ' + esc(subjName(info.exam, info.subject) || '') + (info.ch ? ' · ' + esc(info.ch) : '');
+  }
+  /* 문제 화면 위에 띄우는 개념 창(풀던 문제는 그대로) */
+  let sheet = null;
+  function sheetEl() {
+    if (sheet) return sheet;
+    sheet = document.createElement('div');
+    sheet.className = 'sheet';
+    sheet.hidden = true;
+    sheet.innerHTML = '<div class="sheet-bg" data-act="sheet-close"></div><div class="sheet-body" role="dialog" aria-modal="true" aria-label="개념"></div>';
+    document.body.appendChild(sheet);
+    sheet.addEventListener('click', function (ev) {
+      const el = ev.target.closest('[data-act]');
+      if (!el || el.disabled) return;
+      const act = el.getAttribute('data-act');
+      if (ACT[act]) { ev.preventDefault(); ACT[act](el, ev); }
+    });
+    return sheet;
+  }
+  function openSheet(key) {
+    const info = cInfo(key);
+    if (!info) { toast('이 개념을 열 수 없습니다.'); return; }
+    const s = sheetEl();
+    const learned = !!(store.learned || {})[key];
+    s.querySelector('.sheet-body').innerHTML =
+      '<div class="sheet-head"><div><div class="muted kc-crumb">' + crumb(info) + '</div><h2>' + esc(info.t) + hotTag(info) + '</h2></div>' +
+      '<button class="icon-btn" data-act="sheet-close" aria-label="닫기">✕</button></div>' +
+      '<div class="sheet-scroll">' + conceptBodyHtml(info) +
+      '<p class="muted" style="margin-top:10px">이 개념과 이어진 기출 ' + kCount(key) + '문제 · 개념 탭에서 모아 풀 수 있습니다.</p></div>' +
+      '<div class="sheet-foot"><button class="btn' + (learned ? '' : ' primary') + '" data-act="kc-learned" data-key="' + esc(key) + '">' + (learned ? '이해함 ✓ (취소)' : '이해했어요 ✓') + '</button><button class="btn" data-act="sheet-close">닫기</button></div>';
+    s.hidden = false;
+    document.body.classList.add('sheet-open');
+    s.querySelector('.sheet-scroll').scrollTop = 0;
+    fillCrops(s);
+  }
+  function closeSheet() {
+    if (!sheet || sheet.hidden) return false;
+    sheet.hidden = true;
+    document.body.classList.remove('sheet-open');
+    return true;
+  }
+  /* 개념 탭 */
+  function learnRow(key, extra) {
+    const i = cInfo(key);
+    if (!i) return '';
+    const L = (store.learned || {})[key];
+    const n = kCount(key);
+    return '<button type="button" class="bk-row bk-sec kc-item' + (L ? ' done' : '') + '" data-act="learn-open" data-key="' + esc(key) + '">' +
+      '<span class="bk-t">' + (L ? '<span class="kc-ok">✓</span> ' : '') + esc(i.t) + hotTag(i) + (extra ? '<br><span class="muted">' + extra + '</span>' : '') + '</span>' +
+      '<span class="bk-pg">' + (n ? '기출 ' + n : '') + '</span></button>';
+  }
+  function learnKeysFor(ex, sub) {
+    // 과목·장 순서대로 개념 열쇠 목록과 장 이름
+    const out = [];
+    if (ex === 'energy') {
+      const chs = (D.chapters.energy || {})[sub] || [];
+      chs.forEach(function (ch) {
+        const ks = D.concepts.filter(function (c) { return c.exam === ex && c.subject === sub && c.ch === ch; }).map(function (c) { return 't:' + c.id; });
+        if (ks.length) out.push({ ch: ch, keys: ks });
+      });
+      return out;
+    }
+    // 같은 시험의 책이 여럿이면(압축판·전체) 가장 두꺼운 책 하나로 목록을 만든다
+    books.filter(function (b) { return b.exam === ex; }).sort(function (a, b) { return b.pages.length - a.pages.length; }).slice(0, 1).forEach(function (b) {
+      let cur = null;
+      b.pages.forEach(function (pg) {
+        if (pg.subj !== sub) return;
+        pg.h.forEach(function (h, hi) {
+          if (h.l === 1) { cur = { ch: h.t, keys: [] }; out.push(cur); }
+          else { if (!cur) { cur = { ch: '', keys: [] }; out.push(cur); } cur.keys.push(b.id + '|' + pg.n + '|' + hi); }
+        });
+      });
+    });
+    return out.filter(function (g) { return g.keys.length; });
+  }
+  function learnHome() {
+    const p = store.pref;
+    const ex = p.learnExam || p.exam;
+    const subs = subjects(ex).filter(function (s) { return !s.old; });
+    let sub = p.learnSub && subs.some(function (s) { return s.id === p.learnSub; }) ? p.learnSub : subs[0].id;
+    let h = '<section class="card"><h1>개념 토막</h1>' + examSeg(ex, 'learn-exam');
+    const hasBook = ex !== 'elec' || books.some(function (b) { return b.exam === 'elec'; });
+    const q = queueList(ex);
+    h += '<p class="muted">문제를 풀다 "정답·해설 보기"를 누르거나 틀리면, 그 문제의 핵심 개념이 아래 <b>몰랐던 개념</b>에 모입니다. 해설 아래 <b>관련 개념</b> 단추로 바로 볼 수도 있습니다.</p>';
+    h += '<div class="bk-search"><input type="search" id="kc-q" enterkeyhint="search" placeholder="개념 찾기 (예: 엔트로피, 공기비, 정전 응력)" value="' + esc(lr.q || '') + '"><button class="btn" data-act="learn-search">찾기</button></div></section>';
+    // 몰랐던 개념
+    h += '<section class="card"><div class="between"><h2>몰랐던 개념 <span class="muted">' + q.length + '</span></h2>' +
+      (q.length ? '<button class="btn primary" data-act="learn-queue">차례로 공부</button>' : '') + '</div>';
+    if (!q.length) h += '<p class="empty">아직 없습니다. 문제를 풀다 모르는 문제가 나오면 여기에 쌓입니다.</p>';
+    else {
+      const Q = store.learnQ;
+      h += q.slice(0, 30).map(function (k) {
+        const e = Q[k];
+        return learnRow(k, esc(subjName(cInfo(k).exam, cInfo(k).subject) || '') + ' · ' + e.n + '번 놓침');
+      }).join('');
+      if (q.length > 30) h += '<p class="muted">앞 30개만 보입니다. "차례로 공부"로 모두 넘겨 볼 수 있습니다.</p>';
+      h += '<button class="btn ghost block" data-act="learn-clear">' + (resetArmed === 'learnq' ? '한 번 더 누르면 비웁니다' : '이해한 개념 정리(목록 비우기)') + '</button>';
+    }
+    h += '</section>';
+    // 과목별 개념
+    h += '<section class="card"><h2>과목별 개념</h2>';
+    if (!hasBook) {
+      h += '<p class="empty">전기기사 개념 토막은 요약집에서 가져옵니다. 홈의 <b>🔒 잠긴 학습 자료</b>를 열거나 설정 → 가져오기에서 요약집 파일을 넣으세요.</p></section>';
+      view.innerHTML = h; return;
+    }
+    h += '<div class="chips">' + subs.map(function (s) {
+      return '<button class="chip' + (sub === s.id ? ' on' : '') + '" data-act="learn-sub" data-sub="' + s.id + '">' + esc(s.name) + '</button>';
+    }).join('') + '<button class="chip' + (p.learnFreq ? ' on' : '') + '" data-act="learn-freq">자주 나온 순</button></div>';
+    const groups = learnKeysFor(ex, sub);
+    const allKeys = [].concat.apply([], groups.map(function (g) { return g.keys; }));
+    if (p.learnFreq) {
+      const ranked = allKeys.slice().sort(function (a, b) { return kTop(b) - kTop(a) || kCount(b) - kCount(a); }).slice(0, 40);
+      h += '<p class="muted">이 과목 기출에서 핵심 개념으로 가장 많이 걸린 순서입니다(위 40개).</p>' + ranked.map(function (k) { return learnRow(k, cInfo(k).ch ? esc(cInfo(k).ch) : ''); }).join('');
+    } else {
+      h += groups.map(function (g) {
+        const done = g.keys.filter(function (k) { return (store.learned || {})[k]; }).length;
+        return '<details class="bk-ch"' + (lr.open && lr.open[ex + sub + g.ch] ? ' open' : '') + ' data-lkey="' + esc(ex + sub + g.ch) + '"><summary><span class="bk-t">' + esc(g.ch || '(앞쪽)') + '</span><span class="bk-pg">' + done + '/' + g.keys.length + '</span></summary><div class="bk-secs">' +
+          g.keys.map(function (k) { return learnRow(k); }).join('') + '</div></details>';
+      }).join('');
+    }
+    h += '</section>';
+    view.innerHTML = h;
+    if (lr.y) { window.scrollTo(0, lr.y); lr.y = 0; }
+  }
+  function learnSearch() {
+    const p = store.pref;
+    const ex = p.learnExam || p.exam;
+    const chars = lr.q.replace(/\s+/g, '').split('');
+    const re = new RegExp(chars.map(function (ch) { return ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('\\s*'), 'i');
+    const hits = [];
+    subjects(ex).forEach(function (s) {
+      learnKeysFor(ex, s.id).forEach(function (g) {
+        g.keys.forEach(function (k) {
+          const i = cInfo(k);
+          const body = i.kind === 'text' ? (i.c.b + ' ' + i.c.f) : '';
+          if (re.test(i.t)) hits.push({ k: k, w: 2 }); else if (body && re.test(body)) hits.push({ k: k, w: 1 });
+        });
+      });
+    });
+    hits.sort(function (a, b) { return b.w - a.w || kCount(b.k) - kCount(a.k); });
+    let h = '<section class="card"><div class="bk-bar"><button class="btn ghost" data-act="learn-home">← 개념</button><span class="bk-pn">“' + esc(lr.q) + '” ' + hits.length + '개</span></div>' +
+      '<div class="bk-search"><input type="search" id="kc-q" enterkeyhint="search" value="' + esc(lr.q) + '"><button class="btn" data-act="learn-search">찾기</button></div></section>';
+    h += '<section class="card bk-toc">' + (hits.length ? hits.slice(0, 60).map(function (x) {
+      const i = cInfo(x.k);
+      return learnRow(x.k, esc(subjName(ex, i.subject) || '') + (i.ch ? ' · ' + esc(i.ch) : ''));
+    }).join('') : '<p class="empty">찾은 개념이 없습니다. 더 짧은 낱말로 찾아보세요.</p>') + '</section>';
+    lr.list = hits.map(function (x) { return x.k; }); lr.listName = '찾기 결과';
+    view.innerHTML = h;
+  }
+  function learnView() {
+    const key = lr.key;
+    const info = cInfo(key);
+    if (!info) { lr.mode = 'home'; return learnHome(); }
+    const list = lr.list || [key];
+    const i = list.indexOf(key);
+    const learned = !!(store.learned || {})[key];
+    const rel = (kIndex()[key] || { all: [] }).all;
+    const seen = rel.filter(function (q) { return st(q.id); }).length;
+    let h = '<section class="card"><div class="bk-bar kc-bar"><button class="btn ghost" data-act="learn-home">← ' + esc(lr.listName || '개념') + '</button>' +
+      '<button class="btn ghost" data-act="learn-go" data-d="-1"' + (i <= 0 ? ' disabled' : '') + ' aria-label="이전 개념">◀</button>' +
+      '<span class="bk-pn">' + (i >= 0 ? (i + 1) + ' / ' + list.length : '') + '</span>' +
+      '<button class="btn ghost" data-act="learn-go" data-d="1"' + (i < 0 || i >= list.length - 1 ? ' disabled' : '') + ' aria-label="다음 개념">▶</button><span></span></div>' +
+      '<div class="muted kc-crumb">' + crumb(info) + '</div><h1 class="kc-title">' + esc(info.t) + hotTag(info) + '</h1></section>';
+    h += '<section class="card">' + conceptBodyHtml(info) + '</section>';
+    h += '<section class="card"><div class="grid2"><button class="btn' + (learned ? '' : ' primary') + '" data-act="kc-learned" data-key="' + esc(key) + '">' + (learned ? '이해함 ✓ (취소)' : '이해했어요 ✓') + '</button>' +
+      '<button class="btn" data-act="learn-practice" data-key="' + esc(key) + '"' + (rel.length ? '' : ' disabled') + '>관련 기출 풀기 (' + rel.length + ')</button></div>' +
+      (rel.length ? '<p class="muted" style="margin-top:8px">이 개념과 이어진 문제 ' + rel.length + '개 중 ' + seen + '개를 풀어 봤습니다. 틀린 문제·안 푼 문제부터 최대 10개를 냅니다.</p>' : '') +
+      (info.kind === 'book' ? '<button class="btn ghost block" data-act="learn-page" data-key="' + esc(key) + '">요약집 ' + info.s.pg.n + '쪽 전체 보기</button>' : '') +
+      '</section>';
+    view.innerHTML = h;
+    fillCrops(view);
+  }
+  R.learn = function () {
+    if (lr.mode === 'view' && lr.key) return learnView();
+    if (lr.mode === 'search' && lr.q) return learnSearch();
+    lr.mode = 'home';
+    return learnHome();
+  };
+  function learnOpen(key, list, name) {
+    lr.key = key; lr.mode = 'view';
+    if (list) { lr.list = list; lr.listName = name || '개념'; }
+    if (currentTab() === 'learn') { R.learn(); window.scrollTo(0, 0); } else location.hash = 'learn';
+  }
+  const LR_ACT = {
+    'kc-open': function (el) { openSheet(el.getAttribute('data-key')); },
+    'home-learn': function () { lr.mode = 'home'; location.hash = 'learn'; },
+    'sheet-close': function () { closeSheet(); },
+    'kc-learned': function (el) {
+      const k = el.getAttribute('data-key');
+      store.learned = store.learned || {}; store.learnQ = store.learnQ || {};
+      if (store.learned[k]) { delete store.learned[k]; toast('이해함 표시를 뺐습니다.'); }
+      else { store.learned[k] = Date.now(); delete store.learnQ[k]; toast('이해함으로 표시하고 몰랐던 개념에서 뺐습니다.'); }
+      save();
+      if (sheet && !sheet.hidden) { openSheet(k); return; }
+      if (currentTab() === 'learn') rerenderKeep();
+    },
+    'learn-open': function (el) {
+      const k = el.getAttribute('data-key');
+      if (lr.mode === 'home') {
+        lr.y = window.scrollY;
+        // 같은 목록(장 또는 몰랐던 개념) 안에서 앞뒤로 넘길 수 있게
+        const row = el.closest('.bk-secs');
+        const keys = Array.prototype.map.call((row || el.parentNode).querySelectorAll('[data-act=learn-open]'), function (b) { return b.getAttribute('data-key'); });
+        learnOpen(k, keys, row ? '개념 목록' : '목록');
+      } else learnOpen(k, lr.mode === 'search' ? lr.list : null, '찾기 결과');
+    },
+    'learn-home': function () { lr.mode = 'home'; R.learn(); },
+    'learn-go': function (el) {
+      const list = lr.list || [];
+      const i = list.indexOf(lr.key) + +el.getAttribute('data-d');
+      if (i >= 0 && i < list.length) { lr.key = list[i]; R.learn(); window.scrollTo(0, 0); }
+    },
+    'learn-exam': function (el) { store.pref.learnExam = el.getAttribute('data-ex'); store.pref.learnSub = null; save(); R.learn(); },
+    'learn-sub': function (el) { store.pref.learnSub = el.getAttribute('data-sub'); save(); R.learn(); },
+    'learn-freq': function () { store.pref.learnFreq = !store.pref.learnFreq; save(); R.learn(); },
+    'learn-queue': function () {
+      const ex = store.pref.learnExam || store.pref.exam;
+      const q = queueList(ex);
+      if (q.length) { lr.y = window.scrollY; learnOpen(q[0], q, '몰랐던 개념'); }
+    },
+    'learn-clear': function () { armOnce('learnq', function () { const ex = store.pref.learnExam || store.pref.exam; queueList(ex).forEach(function (k) { delete store.learnQ[k]; }); save(); R.learn(); }); },
+    'learn-search': function () {
+      const inp = document.getElementById('kc-q');
+      lr.q = inp ? inp.value.trim() : '';
+      lr.mode = lr.q ? 'search' : 'home';
+      R.learn(); window.scrollTo(0, 0);
+    },
+    'learn-practice': function (el) {
+      const k = el.getAttribute('data-key');
+      const rel = (kIndex()[k] || { all: [] }).all;
+      const pri = shuffle(rel.filter(function (q) { return needsReview(q.id); }))
+        .concat(shuffle(rel.filter(function (q) { return unseen(q.id) && !needsReview(q.id); })))
+        .concat(shuffle(rel.filter(function (q) { return !needsReview(q.id) && !unseen(q.id); })));
+      startQuiz(pri.slice(0, 10), '개념: ' + cInfo(k).t);
+    },
+    'learn-page': function (el) {
+      const info = cInfo(el.getAttribute('data-key'));
+      if (!info || info.kind !== 'book') return;
+      store.pref.cardView = 'book'; store.pref.bookId = info.s.b.id; save();
+      bk.mode = 'page'; bk.n = info.s.pg.n; bk.anchor = { c: info.s.h.c, y: info.s.h.y };
+      location.hash = 'cards';
+    }
+  };
   R.cards = function () {
     const p = store.pref;
     const seg3 = function (v) {
@@ -1157,16 +1549,18 @@
     if (typeof x.osub === 'string' && x.osub.trim()) q.osub = x.osub.trim().slice(0, 20);
     if (typeof x.note === 'string' && x.note.trim()) q.note = x.note.trim().slice(0, 160);
     if (typeof x.tag === 'string' && x.tag.trim()) q.tag = x.tag.trim().slice(0, 80);
+    if (Array.isArray(x.k)) { const ks = x.k.filter(function (k) { return typeof k === 'string' && KEY_RE.test(k); }).slice(0, 3); if (ks.length) q.k = ks; }
     return { q: q };
   }
   function dupKey(q) { return q.exam + '|' + q.src + '|' + normKey(q.q) + '|' + q.o.map(normKey).join('|'); }
   function importItems(results, origin) {
     const exists = {};
     const ids = {};
-    imported.forEach(function (q) { exists[dupKey(q)] = true; ids[q.id] = true; });
+    imported.forEach(function (q, i) { exists[dupKey(q)] = true; ids[q.id] = i + 1; });
     const stamp = Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36);
     const added = [];
-    let dup = 0;
+    let dup = 0, upd = 0;
+    const repl = {};
     const errs = [];
     const bySrc = {};
     results.forEach(function (res, i) {
@@ -1174,7 +1568,9 @@
       if (res.err) { errs.push((res.line || i + 1) + '행: ' + res.err); return; }
       const q = res.q;
       const k = dupKey(q);
-      if (exists[k] || (q.id && ids[q.id])) { dup++; return; }
+      // 고정 번호(id)가 같은 문제는 새 내용(해설 손질·개념 연결 등)으로 바꿔 넣는다. 풀이 기록은 id로 이어진다.
+      if (q.id && ids[q.id]) { q.imp = true; repl[ids[q.id] - 1] = q; upd++; return; }
+      if (exists[k]) { dup++; return; }
       exists[k] = true;
       if (!q.id) q.id = 'imp-' + stamp + '-' + (added.length + 1);
       ids[q.id] = true;
@@ -1182,10 +1578,10 @@
       added.push(q);
       bySrc[q.src] = (bySrc[q.src] || 0) + 1;
     });
-    const report = { origin: origin, added: added.length, dup: dup, errs: errs, bySrc: bySrc };
-    if (!added.length) return Promise.resolve(report);
+    const report = { origin: origin, added: added.length, dup: dup, upd: upd, errs: errs, bySrc: bySrc };
+    if (!added.length && !upd) return Promise.resolve(report);
     const before = imported;
-    imported = imported.concat(added);
+    imported = imported.map(function (q, i) { return repl[i] || q; }).concat(added);
     return saveImported().then(function (ok) {
       if (!ok) { imported = before; report.fail = true; report.added = 0; }
       return report;
@@ -1198,6 +1594,7 @@
       const srcs = Object.keys(r.bySrc);
       return '<strong>' + r.origin + '</strong>에서 ' + r.added + '문제를 가져왔습니다' +
         (srcs.length ? ' (' + (srcs.length > 6 ? srcs.length + '개 묶음' : srcs.map(function (s) { return esc(s) + ' ' + r.bySrc[s]; }).join(', ')) + ')' : '') + '.' +
+        (r.upd ? '<br>이미 있던 문제 ' + r.upd + '개는 새 내용으로 바꿨습니다(풀이 기록 유지).' : '') +
         (r.dup ? '<br>이미 있는 문제 ' + r.dup + '개는 건너뛰었습니다.' : '') +
         (r.errs.length ? '<br><span class="fail">건너뛴 행 ' + r.errs.length + '개</span><br><span class="muted">' + r.errs.slice(0, 8).map(esc).join('<br>') + (r.errs.length > 8 ? '<br>…' : '') + '</span>' : '');
     }).join('<hr>');
@@ -1496,7 +1893,7 @@
     saveImported().then(function () { toast(gone.length + '문제를 지웠습니다.'); if (currentTab() === 'settings') R.settings(); });
   }
   function armOnce(key, fn) {
-    if (resetArmed !== key) { resetArmed = key; R.settings(); setTimeout(function () { if (resetArmed === key) { resetArmed = false; } }, 5000); return; }
+    if (resetArmed !== key) { resetArmed = key; rerenderKeep(); setTimeout(function () { if (resetArmed === key) { resetArmed = false; } }, 5000); return; }
     resetArmed = false; fn();
   }
   const ACT = {
@@ -1526,6 +1923,7 @@
         if (it.pick !== null || it.peek) return;
         it.pick = it.order[k];
         record(it.q, it.pick === it.q.a);
+        if (it.pick !== it.q.a) queueConcept(it.q, 'wrong');
         quizItem();
       } else {
         it.pick = it.order[k];
@@ -1537,10 +1935,11 @@
       if (!it || it.pick !== null || it.show) return;
       it.pick = it.order[+el.getAttribute('data-k')];
       record(it.q, it.pick === it.q.a);
+      if (it.pick !== it.q.a) queueConcept(it.q, 'wrong');
       it.show = true;
       rerenderKeep();
     },
-    'peek': function () { const it = itemFor(); if (it) { it.peek = true; quizItem(); } },
+    'peek': function () { const it = itemFor(); if (it) { it.peek = true; queueConcept(it.q, 'peek'); quizItem(); } },
     'unpeek': function () { const it = itemFor(); if (it) { it.peek = false; quizItem(); } },
     'toggle-exp': function () { const it = itemFor(); if (it) { it.hideExp = !it.hideExp; quizItem(); } },
     'list-toggle': function (el) { const it = itemFor(el); if (it) { it.show = !it.show; rerenderKeep(); } },
@@ -1677,6 +2076,7 @@
     }
   };
   Object.keys(BK_ACT).forEach(function (k) { ACT[k] = BK_ACT[k]; });
+  Object.keys(LR_ACT).forEach(function (k) { ACT[k] = LR_ACT[k]; });
   view.addEventListener('click', function (ev) {
     const el = ev.target.closest('[data-act]');
     if (!el || el.disabled) return;
@@ -1719,6 +2119,7 @@
   });
   view.addEventListener('keydown', function (ev) {
     if (ev.key === 'Enter' && ev.target.id === 'bk-q') { ev.preventDefault(); ACT['bk-search'](); return; }
+    if (ev.key === 'Enter' && ev.target.id === 'kc-q') { ev.preventDefault(); ACT['learn-search'](); return; }
     if (ev.key === 'Enter' && ev.target.id === 'vault-pw') { ev.preventDefault(); ACT['vault-open'](); return; }
     if (ev.key !== 'Enter' || !ev.target.getAttribute) return;
     const act = ev.target.getAttribute('data-act');
@@ -1727,7 +2128,10 @@
   });
   view.addEventListener('toggle', function (ev) {
     const d = ev.target;
-    if (d && d.classList && d.classList.contains('bk-ch')) { const k = d.getAttribute('data-key'); if (k) bk.open[k] = d.open; }
+    if (d && d.classList && d.classList.contains('bk-ch')) {
+      const k = d.getAttribute('data-key'); if (k) bk.open[k] = d.open;
+      const lk = d.getAttribute('data-lkey'); if (lk) { lr.open = lr.open || {}; lr.open[lk] = d.open; }
+    }
   }, true);
   // 요약집 쪽 넘기기: 옆으로 밀기·화살표 키
   let touch0 = null;
@@ -1743,6 +2147,8 @@
     if (quick && Math.abs(dx) > 70 && Math.abs(dy) < 45) bookGo(dx < 0 ? 1 : -1);
   }, { passive: true });
   document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && closeSheet()) return;
+    if (sheet && !sheet.hidden) return;
     if (currentTab() === 'cards' && store.pref.cardView === 'book' && bk.mode === 'page' && !session) {
       const tg = (ev.target.tagName || '').toLowerCase();
       if (tg !== 'input' && tg !== 'textarea') {
@@ -1769,5 +2175,5 @@
   });
 
   view.innerHTML = '<section class="card"><p class="muted">불러오는 중…</p></section>';
-  loadImported().then(loadBooks).then(function () { route(); return checkVault(); }).then(function () { if (vaultPending() && currentTab() === 'home') R.home(); }, route);
+  loadImported().then(loadBooks).then(function () { kReset(); route(); return checkVault(); }).then(function () { if (vaultPending() && currentTab() === 'home') R.home(); }, route);
 })();
